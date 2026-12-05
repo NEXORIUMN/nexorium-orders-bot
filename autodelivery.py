@@ -33,8 +33,8 @@
     G2BULK_LOW_BALANCE - порог баланса G2Bulk в $ (по умолчанию 20)
 
 Пополнение Steam по логину (EpinBy, "kind": "steam_topup"):
-    STEAM_DRY_RUN   - "1" (по умолчанию): тестовый режим для Steam, даже если DRY_RUN=0.
-                      "0": боевой режим.
+    STEAM_DRY_RUN   - "1": тестовый режим для Steam. По умолчанию — как dry_run_default
+                      в products.json (сейчас "0", боевой). Общий DRY_RUN=1 тоже включает тест.
 """
 
 import functools
@@ -1240,7 +1240,8 @@ MSG_BAD_STEAM_LOGIN = (
 
 def _steam_dry(product):
     env = product.get("dry_run_env", "STEAM_DRY_RUN")
-    return DRY_RUN or os.getenv(env, "1").strip().lower() not in ("0", "off", "false", "no")
+    default = str(product.get("dry_run_default", "1"))
+    return DRY_RUN or os.getenv(env, default).strip().lower() not in ("0", "off", "false", "no")
 
 
 def parse_steam_login(text):
@@ -1250,7 +1251,7 @@ def parse_steam_login(text):
     t = str(text).strip().strip("'\"«»`")
     if "steamcommunity" in t.lower() or "/" in t or " " in t:
         return None
-    return t if re.fullmatch(r"[A-Za-z0-9_.\-]{2,64}", t) else None
+    return t if re.fullmatch(r"[A-Za-z0-9_]{3,64}", t) else None
 
 
 def parse_steam_currency(text):
@@ -1290,18 +1291,26 @@ def _steam_rates():
 
 
 def _steam_paid_usd(info):
-    """Сколько заплатил покупатель, в $ по курсу EpinBy. None — не удалось узнать."""
-    try:
-        paid = float((info or {}).get("amount"))
-    except (TypeError, ValueError):
-        return None
+    """Сколько мы получим за заказ (выплата продавцу, иначе сумма оплаты), в $ по курсу EpinBy.
+    -> (сумма в $, "выплата"|"оплата") или (None, None)."""
+    paid, kind = None, None
+    for key, name in (("profit", "выплата"), ("amount", "оплата")):
+        try:
+            paid = float((info or {}).get(key))
+            if paid > 0:
+                kind = name
+                break
+        except (TypeError, ValueError):
+            pass
+    if not kind:
+        return None, None
     cur = str((info or {}).get("currency_type") or "").upper()
     cur = {"RUR": "RUB", "WMR": "RUB", "WMZ": "USD", "WMK": "KZT", "WMU": "UAH"}.get(cur, cur)
     try:
         rate = _steam_rates().get(cur)
     except Exception:
-        return None
-    return paid / rate if rate else None
+        return None, None
+    return (paid / rate, kind) if rate else (None, None)
 
 
 def _steam_parse(product, info):
@@ -1336,6 +1345,7 @@ def _deliver_steam(invoice_id, product, info, resume=None):
     dry = _steam_dry(product)
     if resume:
         login, currency, amount = resume["player_id"], resume.get("currency", "RUB"), float(resume["amount"])
+        paid_usd, paid_kind = resume.get("paid_usd"), resume.get("paid_kind")
     else:
         login, currency, amount, missing = _steam_parse(product, info)
         if missing:
@@ -1344,8 +1354,9 @@ def _deliver_steam(invoice_id, product, info, resume=None):
                     f"выдайте вручную.\nОпции: {_options(info or {}) or (info or {}).get('options')}\n"
                     f"Количество: {(info or {}).get('cnt_goods')} {(info or {}).get('unit_goods') or ''}")
             return
+        paid_usd, paid_kind = _steam_paid_usd(info)
         _set_status(invoice_id, status="new", player_id=login, amount=amount, currency=currency,
-                    plan=[amount])
+                    plan=[amount], paid_usd=paid_usd, paid_kind=paid_kind)
     what = f"Steam {amount:g} {currency} → {login}"
 
     # проверка логина
@@ -1384,16 +1395,29 @@ def _deliver_steam(invoice_id, product, info, resume=None):
     receive = quote.get("will_receive")
     receive_text = f"\nПридёт на аккаунт: {float(receive):g} {currency}" if receive else ""
 
-    # защита: не покупаем дороже, чем заплатил покупатель (ошибка в опциях, не та валюта и т.п.)
-    paid_usd = None if resume else _steam_paid_usd(info)
-    margin = ""
-    if paid_usd:
-        margin = f"\nПокупатель заплатил ≈ ${paid_usd:.2f}, прибыль до комиссии ≈ ${paid_usd - price:.2f}"
-        if price > paid_usd * float(product.get("max_cost_share", 1.0)):
-            _set_status(invoice_id, status="manual", error="себестоимость выше оплаты")
-            _notify(f"❗ Заказ {invoice_id}: {what} стоит ${price:.2f} в EpinBy, а покупатель заплатил "
-                    f"≈ ${paid_usd:.2f}. Не покупаю — проверьте валюту и сумму, выдайте вручную.")
-            return
+    # защита от убытка и от ошибки в опциях (не та валюта, не та сумма):
+    #   себестоимость выше выплаты — не покупаем (минус);
+    #   себестоимость намного ниже выплаты — скорее всего, сумма/валюта прочитаны неверно
+    #   (покупатель получил бы меньше, чем оплатил) — тоже не покупаем.
+    if not paid_usd:
+        _set_status(invoice_id, status="manual", error="не известна сумма оплаты")
+        _notify(f"❗ Заказ {invoice_id}: {what} (${price:.2f}) — не смог узнать, сколько заплатил покупатель, "
+                f"поэтому не покупаю. Выдайте вручную.")
+        return
+    margin = f"\nНаша {paid_kind} ≈ ${paid_usd:.2f}, прибыль ≈ ${paid_usd - price:.2f}"
+    max_share = float(product.get("max_cost_share", 1.0))
+    min_share = float(product.get("min_cost_share", 0.5))
+    if price > paid_usd * max_share:
+        _set_status(invoice_id, status="manual", error="себестоимость выше оплаты")
+        _notify(f"❗ Заказ {invoice_id}: {what} стоит ${price:.2f} в EpinBy, а наша {paid_kind} "
+                f"≈ ${paid_usd:.2f}. Не покупаю (был бы минус) — проверьте валюту и сумму, выдайте вручную.")
+        return
+    if price < paid_usd * min_share:
+        _set_status(invoice_id, status="manual", error="себестоимость подозрительно низкая")
+        _notify(f"❗ Заказ {invoice_id}: {what} стоит всего ${price:.2f}, а наша {paid_kind} ≈ ${paid_usd:.2f}. "
+                f"Похоже, сумма или валюта прочитаны неверно (покупатель получил бы меньше, чем оплатил). "
+                f"Не покупаю — выдайте вручную.\nОпции: {_options(info or {}) or '—'}")
+        return
 
     if dry:
         _set_status(invoice_id, status="dry_run")
@@ -1412,9 +1436,11 @@ def _deliver_steam(invoice_id, product, info, resume=None):
             if e.code == "INSUFFICIENT_FUNDS":
                 _notify("💸 На балансе EpinBy не хватает денег! Пополните баланс.")
             err = f"{e.code} {e.message}"
+            if e.code == "IDEMPOTENCY_CONFLICT" or (e.http_status or 0) >= 500:
+                err = f"{UNSURE} {err} — заказ в EpinBy мог создаться, проверьте перед ручной выдачей"
             break
         except Exception as e:
-            err = f"{UNSURE} сеть: {_hide(e)[:150]}"
+            err = f"{UNSURE} сеть: {_hide(e)[:150]} — заказ в EpinBy мог создаться, проверьте перед ручной выдачей"
             time.sleep(min(90, 5 * (attempt + 1)))
 
     if order:

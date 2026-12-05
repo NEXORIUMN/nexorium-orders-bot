@@ -183,6 +183,12 @@ def setup(notify, send_chat, hide):
     if report:
         text += "\n\n" + report
     try:
+        report = _single_startup_report()
+    except Exception as e:
+        report = f"⚠️ Карточки «один товар EpinBy»: проверка не удалась ({_hide(e)[:120]})"
+    if report:
+        text += "\n\n" + report
+    try:
         report = _uc_fallback_report()
     except Exception as e:
         report = f"⚠️ Запасной G2Bulk для UC: проверка не удалась ({_hide(e)[:120]})"
@@ -409,6 +415,8 @@ def _deliver_safe(invoice_id, product, info, resume=None):
             _deliver_stars(invoice_id, product, info, resume)
         elif product.get("kind") == "steam_topup":
             _deliver_steam(invoice_id, product, info, resume)
+        elif product.get("kind") == "epinby_single":
+            _deliver_single(invoice_id, product, info, resume)
         elif product.get("kind") == "g2bulk":
             _deliver_g2bulk(invoice_id, product, info, resume)
         elif product.get("kind") == "epinby_mix":
@@ -955,7 +963,7 @@ def _buy_ids(invoice_id, idx, label, ids, player_id):
     return _buy_ids_ex(invoice_id, idx, label, ids, player_id)[:3]
 
 
-def _buy_ids_ex(invoice_id, idx, label, ids, player_id):
+def _buy_ids_ex(invoice_id, idx, label, ids, player_id, server_id=None):
     """
     -> (успех, product_id, ошибка, точно_не_выдано).
     точно_не_выдано = True, только если по каждому товару EpinBy сразу отказал
@@ -968,6 +976,8 @@ def _buy_ids_ex(invoice_id, idx, label, ids, player_id):
     for pid in ids:
         key = f"ggsel-{invoice_id}-{idx}-{pid}"
         body = {"product_id": pid, "qty": 1, "player_id": player_id}
+        if server_id:
+            body["server_id"] = server_id
         order = None
         for attempt in range(NET_RETRIES):
             try:
@@ -1486,6 +1496,168 @@ def _steam_startup_report():
         return f"🎮 Steam (EpinBy): {mode} режим, сервис {state}, валюты: {', '.join(map(str, curs)) or '?'}"
     except Exception as e:
         return f"🎮 Steam (EpinBy): {mode} режим, ⚠️ настройки не получены ({_hide(e)[:100]})"
+
+
+# ---------------------------------------------------------------- одна карточка = один товар EpinBy (с сервером)
+#
+# "kind": "epinby_single" — например, MLBB «50+5 X2 алмазов»: каждая карточка GGSel — один товар EpinBy.
+# Товар ищется в каталоге EpinBy: категория содержит category_match (предпочтительно с category_prefer,
+# например «global»), название подходит под name_regex и не подходит под name_exclude.
+# Нашлось несколько товаров с одинаковым названием — берутся по цене, следующий только если
+# предыдущий ТОЧНО не выдан (отказ / FAILED). Нашлось несколько разных — не угадываем, ручная выдача.
+
+_REGION_WORDS = re.compile(r"russia|росси|\bru\b|indonesia|\bid\b|philipp|\bph\b|malaysia|\bmy\b|brazil|\bbr\b|"
+                           r"myanmar|\bmm\b|cambodia|thailand|vietnam|singapore|\bsg\b|india|turkey", re.I)
+
+
+def _single_candidates(product):
+    """-> (список товаров EpinBy по возрастанию цены, ошибка)"""
+    want_cat = str(product.get("category_match") or "").lower()
+    prefer = str(product.get("category_prefer") or "").lower()
+    ex = re.compile(product["name_exclude"], re.I) if product.get("name_exclude") else None
+    items = []
+    # name_regex — основное название («50+5»), name_regex_alt — запасное («55 Diamonds»), только если основного нет
+    for key in ("name_regex", "name_regex_alt"):
+        if not product.get(key):
+            continue
+        rx = re.compile(product[key], re.I)
+        found = [it for it in _ep_topups()
+                 if want_cat in str(it.get("category") or "").lower()
+                 and rx.search(str(it.get("name") or "")) and not (ex and ex.search(str(it.get("name") or "")))]
+        if prefer:
+            pref = [it for it in found if prefer in str(it.get("category") or "").lower()]
+            found = pref or [it for it in found if not _REGION_WORDS.search(str(it.get("category") or ""))]
+        if found:
+            items = found
+            break
+    items = [it for it in items if str(it.get("stock_status") or "in_stock").lower() not in ("out_of_stock", "disabled")]
+    if not items:
+        return [], "подходящего товара нет в каталоге EpinBy (или нет в наличии)"
+    names = {_ep_clean(it.get("name")) for it in items}
+    if len(names) > 1:
+        listing = "; ".join(sorted({f"{it.get('name')} [{it.get('category')}]" for it in items}))[:400]
+        return [], f"подходит несколько разных товаров EpinBy, не угадываю: {listing}"
+    return sorted(items, key=lambda it: float(it.get("price") or 1e9)), None
+
+
+def parse_id_server(id_text, server_text):
+    """'123456789', '1234' -> ('123456789', '1234'); '123456789 (1234)' в одном поле — тоже."""
+    pid = sid = None
+    nums = re.findall(r"\d+", str(id_text or ""))
+    if nums:
+        pid = nums[0]
+        if len(nums) >= 2 and not server_text:
+            sid = nums[1]
+    if server_text:
+        m = re.search(r"\d+", str(server_text))
+        sid = m.group(0) if m else None
+    return pid, sid
+
+
+def _deliver_single(invoice_id, product, info, resume=None):
+    title = product.get("title", "")
+    dry = _mix_dry(product)
+    need_server = bool(product.get("server_option"))
+    if resume:
+        player_id, server_id = resume["player_id"], resume.get("server_id")
+        paid_usd, paid_kind = resume.get("paid_usd"), resume.get("paid_kind")
+    else:
+        options = _options(info or {})
+        id_opts = [(n, v) for n, v in options
+                   if not (need_server and _option_name_match(n, product["server_option"]))]
+        id_text = _find_option(id_opts, product.get("id_option", "id"))
+        server_text = _find_option(options, product["server_option"]) if need_server else None
+        if not id_text and server_text and len(re.findall(r"\d+", server_text)) >= 2:
+            id_text, server_text = server_text, None   # одно поле «ID (Server)»: 55667788 (1234)
+        player_id, server_id = parse_id_server(id_text, server_text)
+        if not player_id or (need_server and not server_id):
+            _set_status(invoice_id, status="manual", error="не разобраны ID/сервер")
+            _notify(f"❗ Автовыдача, заказ {invoice_id} ({title}): не смог прочитать ID игрока"
+                    f"{' или сервер' if need_server else ''}, выдайте вручную.\nОпции: {options or (info or {}).get('options')}")
+            return
+        paid_usd, paid_kind = _steam_paid_usd(info)
+        _set_status(invoice_id, status="new", player_id=player_id, server_id=server_id, plan=[title],
+                    paid_usd=paid_usd, paid_kind=paid_kind)
+    who = f"{player_id}" + (f" ({server_id})" if server_id else "")
+
+    try:
+        items, err = _single_candidates(product)
+    except Exception as e:
+        items, err = [], f"каталог EpinBy не получен: {_hide(e)[:150]}"
+    if not items:
+        _set_status(invoice_id, status="manual", error=err)
+        _notify(f"❗ Заказ {invoice_id}: {title} → {who} — {err}. Выдайте вручную." + _balance_line())
+        return
+    ids = [int(it["id"]) for it in items]
+    ep_name = items[0].get("name")
+    price = float(items[0].get("price") or 0)
+
+    # проверка игрока (с сервером)
+    if not resume:
+        try:
+            body = {"product_id": ids[0], "player_id": player_id}
+            if server_id:
+                body["server_id"] = server_id
+            v = epinby_post("/validate-player", body) or {}
+            nick = v.get("nickname") or v.get("player_name")
+            if nick:
+                who += f" — {nick}"
+        except EpinbyError as e:
+            if e.code == "VALIDATION_ERROR" and not _is_product_error(e.message):
+                _set_status(invoice_id, status="manual", error="неверный ID")
+                if not dry:
+                    _send_error_chat(invoice_id, MSG_BAD_ID.format(player_id=who))
+                _notify(f"⚠️ Заказ {invoice_id}: {title} — игрок {who} не найден. "
+                        f"Покупателю не писал, выдайте вручную.\nОтвет: {e.message}")
+                return
+            print(f"Заказ {invoice_id}: проверка игрока не удалась ({e.code} {e.message}), продолжаю")
+        except Exception as e:
+            print(f"Заказ {invoice_id}: проверка игрока не удалась ({_hide(e)[:120]}), продолжаю")
+
+    # защита от убытка
+    if paid_usd and price and price > paid_usd * float(product.get("max_cost_share", 1.0)):
+        _set_status(invoice_id, status="manual", error="себестоимость выше оплаты")
+        _notify(f"❗ Заказ {invoice_id}: {title} — «{ep_name}» стоит ${price:.2f} в EpinBy, а наша {paid_kind} "
+                f"≈ ${paid_usd:.2f}. Не покупаю (был бы минус), выдайте вручную.")
+        return
+    margin = f"\nНаша {paid_kind} ≈ ${paid_usd:.2f}, прибыль ≈ ${paid_usd - price:.2f}" if paid_usd and price else ""
+
+    if dry:
+        _set_status(invoice_id, status="dry_run")
+        _notify(f"🧪 Тест. Заказ {invoice_id}: {title} → {who}.\nКупил бы в EpinBy: «{ep_name}» "
+                f"(товар {ids[0]}, ${price:.2f}){margin}\nНичего не куплено (тестовый режим)." + _balance_line())
+        return
+
+    _set_status(invoice_id, status="in_progress")
+    ok, pid, err, definitive = _buy_ids_ex(invoice_id, 0, title, ids, player_id, server_id)
+    if ok:
+        _set_status(invoice_id, status="done")
+        _send_chat(invoice_id, MSG_DONE)
+        _notify(f"✅ Заказ {invoice_id} выдан автоматически: {title} → {who}.\nEpinBy: «{ep_name}» "
+                f"(товар {pid}, ≈ ${price:.2f})." + _balance_line())
+        return
+    _set_status(invoice_id, status="manual", error=err)
+    _send_error_chat(invoice_id, MSG_MANUAL)
+    _notify(f"❗ Заказ {invoice_id}: {title} → {who} не выдано.\nПричина: {_ep_human(err, definitive)}\n"
+            f"Доделайте вручную." + _balance_line())
+
+
+def _single_startup_report():
+    prods = [(k, v) for k, v in (_config or {}).get("ggsel_products", {}).items()
+             if not k.startswith("_") and v.get("kind") == "epinby_single"]
+    if not prods or not EPINBY_KEY:
+        return ""
+    lines = []
+    for k, v in prods:
+        items, err = _single_candidates(v)
+        mode = "🧪" if _mix_dry(v) else "🟢"
+        if items:
+            it = items[0]
+            extra = f" (+{len(items) - 1} запасн.)" if len(items) > 1 else ""
+            lines.append(f"{mode} {v.get('title', k)} → «{it.get('name')}» [{it.get('category')}], ${float(it.get('price') or 0):.2f}{extra}")
+        else:
+            lines.append(f"⚠️ {v.get('title', k)}: {err} — заказы пойдут на ручную выдачу")
+    return "Карточки EpinBy (один товар):\n" + "\n".join(lines)
 
 
 # ---------------------------------------------------------------- G2Bulk

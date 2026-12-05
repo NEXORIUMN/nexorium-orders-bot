@@ -61,6 +61,24 @@
         "lite"
       ],
       "use": "102795880"
+    },
+    {
+      "_comment": "Пополнение Steam по логину (EpinBy). Любая карточка со «steam/стим» и «пополнение» в названии.",
+      "all": [
+        "steam|стим",
+        "пополн|top-up|topup|top up"
+      ],
+      "none": [
+        "ключ",
+        "key",
+        "гифт",
+        "gift",
+        "карта",
+        "card",
+        "код ",
+        "code"
+      ],
+      "use": "steam_topup"
     }
   ],
   "ggsel_products": {
@@ -526,6 +544,18 @@
     },
     "_arena_help": {
       "_comment": "Arena Breakout: Infinity (EpinBy, категория Arena Breakout Infinite). Пропуска по названию (aliases), облигации по количеству из опции или из названия товара. Тестовый режим: ARENA_DRY_RUN=1."
+    },
+    "steam_topup": {
+      "_comment": "Пополнение Steam по логину через EpinBy (/steam-topup). Логин — поле login_option, валюта — currency_option (RUB/KZT/UAH, по умолчанию default_currency), сумма — amount_option или количество товара. Не покупаем, если в EpinBy дороже, чем заплатил покупатель. Тестовый режим: STEAM_DRY_RUN=1 (по умолчанию). Когда узнаем ID карточки на GGSel — можно добавить её сюда отдельным ключом.",
+      "title": "Пополнение Steam",
+      "kind": "steam_topup",
+      "login_option": "логин|login",
+      "currency_option": "валют|currency|регион|region|страна",
+      "amount_option": "сумм|amount|номинал|пополн",
+      "amount_from_quantity": true,
+      "default_currency": "RUB",
+      "dry_run_env": "STEAM_DRY_RUN",
+      "max_cost_share": 1.0
     }
   }
 }

@@ -31,6 +31,10 @@
     G2BULK_DRY_RUN  - "1" (по умолчанию): товары G2Bulk работают в тестовом режиме,
                       даже если DRY_RUN=0. "0": боевой режим для G2Bulk.
     G2BULK_LOW_BALANCE - порог баланса G2Bulk в $ (по умолчанию 20)
+
+Пополнение Steam по логину (EpinBy, "kind": "steam_topup"):
+    STEAM_DRY_RUN   - "1" (по умолчанию): тестовый режим для Steam, даже если DRY_RUN=0.
+                      "0": боевой режим.
 """
 
 import functools
@@ -173,6 +177,9 @@ def setup(notify, send_chat, hide):
     if report:
         text += "\n\n" + report
     report = _g2_startup_report()
+    if report:
+        text += "\n\n" + report
+    report = _steam_startup_report()
     if report:
         text += "\n\n" + report
     try:
@@ -400,6 +407,8 @@ def _deliver_safe(invoice_id, product, info, resume=None):
     try:
         if product.get("kind") == "tg_stars":
             _deliver_stars(invoice_id, product, info, resume)
+        elif product.get("kind") == "steam_topup":
+            _deliver_steam(invoice_id, product, info, resume)
         elif product.get("kind") == "g2bulk":
             _deliver_g2bulk(invoice_id, product, info, resume)
         elif product.get("kind") == "epinby_mix":
@@ -1212,6 +1221,245 @@ def _wait_stars(order_id, status):
     status = _poll(lambda: epinby_get(f"/telegram-stars/order/{order_id}").get("status"), EP_DONE | EP_FAILED,
                    f"EpinBy Stars #{order_id}")
     return "COMPLETED" if status in EP_DONE else status
+
+
+# ---------------------------------------------------------------- Steam (пополнение по логину)
+
+STEAM_CURRENCIES = {
+    "RUB": ("rub", "руб", "₽", "рф", "росси", "russia"),
+    "KZT": ("kzt", "тенге", "тг", "₸", "казах", "kazakh", "kz"),
+    "UAH": ("uah", "грн", "гривн", "₴", "украин", "ukrain", "ua"),
+    "USD": ("usd", "$", "доллар", "dollar"),
+}
+MSG_BAD_STEAM_LOGIN = (
+    "Здравствуйте! Не получается пополнить Steam-аккаунт с логином {login}. "
+    "Пожалуйста, проверьте логин (это логин для входа, не ник и не ссылка на профиль) "
+    "и напишите его в этот чат — менеджер выполнит заказ."
+)
+
+
+def _steam_dry(product):
+    env = product.get("dry_run_env", "STEAM_DRY_RUN")
+    return DRY_RUN or os.getenv(env, "1").strip().lower() not in ("0", "off", "false", "no")
+
+
+def parse_steam_login(text):
+    """Логин Steam: латиница, цифры, _ (3–64 символа). Ссылку на профиль логином не считаем."""
+    if not text:
+        return None
+    t = str(text).strip().strip("'\"«»`")
+    if "steamcommunity" in t.lower() or "/" in t or " " in t:
+        return None
+    return t if re.fullmatch(r"[A-Za-z0-9_.\-]{2,64}", t) else None
+
+
+def parse_steam_currency(text):
+    low = f" {_PRICE_TAIL.sub('', str(text or '')).lower()} "
+    for code, words in STEAM_CURRENCIES.items():
+        for w in words:
+            if (len(w) <= 2 and re.search(rf"(?<![a-zа-я]){re.escape(w)}(?![a-zа-я])", low)) or \
+                    (len(w) > 2 and w in low):
+                return code
+    return None
+
+
+def parse_steam_amount(text):
+    """'1000 руб (+1150 RUB)' -> 1000.0, '500,50' -> 500.5"""
+    if not text:
+        return None
+    t = _PRICE_TAIL.sub("", str(text))
+    m = re.search(r"\d[\d\s]*(?:[.,]\d+)?", t)
+    if not m:
+        return None
+    try:
+        return float(re.sub(r"\s", "", m.group(0)).replace(",", "."))
+    except ValueError:
+        return None
+
+
+def _steam_rates():
+    """Курсы EpinBy (сколько единиц валюты за $1) -> {"RUB": 84.3, ...}"""
+    cfg = epinby_get("/steam-topup/config") or {}
+    rates = {"USD": 1.0}
+    for c in cfg.get("currencies") or []:
+        try:
+            rates[str(c.get("code")).upper()] = float(c.get("rate"))
+        except (TypeError, ValueError):
+            pass
+    return rates
+
+
+def _steam_paid_usd(info):
+    """Сколько заплатил покупатель, в $ по курсу EpinBy. None — не удалось узнать."""
+    try:
+        paid = float((info or {}).get("amount"))
+    except (TypeError, ValueError):
+        return None
+    cur = str((info or {}).get("currency_type") or "").upper()
+    cur = {"RUR": "RUB", "WMR": "RUB", "WMZ": "USD", "WMK": "KZT", "WMU": "UAH"}.get(cur, cur)
+    try:
+        rate = _steam_rates().get(cur)
+    except Exception:
+        return None
+    return paid / rate if rate else None
+
+
+def _steam_parse(product, info):
+    """-> (логин, валюта, сумма, ошибка)"""
+    options = _options(info or {})
+    login = parse_steam_login(_find_option(options, product.get("login_option", "логин|login")))
+    cur_text = _find_option(options, product.get("currency_option", "валют|currency|регион|region|страна"))
+    currency = parse_steam_currency(cur_text) if cur_text else None
+    amount_text = _find_option(options, product.get("amount_option", "сумм|amount|номинал|пополн"))
+    amount = parse_steam_amount(amount_text) if amount_text else None
+    if amount is None and product.get("amount_from_quantity", True):
+        # сумма = количество товара (карточка «1 шт = 1 рубль/тенге/гривна»)
+        amount = parse_steam_amount(str((info or {}).get("cnt_goods") or ""))
+    if not currency:
+        # валюта в тексте суммы или в единицах товара
+        for src in (amount_text, (info or {}).get("unit_goods")):
+            currency = parse_steam_currency(src) if src else None
+            if currency:
+                break
+    if not currency:
+        # в названии карточки — только если там одна валюта («RUB/KZT/UAH» не подходит)
+        name = str((info or {}).get("_product_name") or "")
+        found = {parse_steam_currency(w) for w in re.split(r"[\s/|,]+", name) if w} - {None}
+        currency = found.pop() if len(found) == 1 else None
+    currency = currency or product.get("default_currency", "RUB")
+    missing = [w for w, v in (("логин", login), ("сумма", amount)) if not v]
+    return login, currency, amount, (", ".join(missing) if missing else None)
+
+
+def _deliver_steam(invoice_id, product, info, resume=None):
+    title = product.get("title", "Steam")
+    dry = _steam_dry(product)
+    if resume:
+        login, currency, amount = resume["player_id"], resume.get("currency", "RUB"), float(resume["amount"])
+    else:
+        login, currency, amount, missing = _steam_parse(product, info)
+        if missing:
+            _set_status(invoice_id, status="manual", error=f"не разобраны опции: {missing}")
+            _notify(f"❗ Автовыдача, заказ {invoice_id} ({title}): не смог прочитать {missing}, "
+                    f"выдайте вручную.\nОпции: {_options(info or {}) or (info or {}).get('options')}\n"
+                    f"Количество: {(info or {}).get('cnt_goods')} {(info or {}).get('unit_goods') or ''}")
+            return
+        _set_status(invoice_id, status="new", player_id=login, amount=amount, currency=currency,
+                    plan=[amount])
+    what = f"Steam {amount:g} {currency} → {login}"
+
+    # проверка логина
+    try:
+        chk = epinby_post("/steam-topup/check-login", {"steam_login": login}) or {}
+        if chk.get("can_refill") is False:
+            raise EpinbyError("STEAM_LOGIN_NOT_REFILLABLE", "логин нельзя пополнить")
+    except EpinbyError as e:
+        if e.code in ("STEAM_LOGIN_NOT_REFILLABLE", "VALIDATION_ERROR", "NOT_FOUND"):
+            _set_status(invoice_id, status="manual", error="логин нельзя пополнить")
+            if not dry:
+                _send_error_chat(invoice_id, MSG_BAD_STEAM_LOGIN.format(login=login))
+            _notify(f"⚠️ Заказ {invoice_id}: {what} — EpinBy не может пополнить этот логин. "
+                    f"Покупателю не писал, выдайте вручную.\nОтвет: {e.message}")
+            return
+        print(f"Заказ {invoice_id}: проверка логина Steam не удалась ({e.code}), продолжаю")
+    except Exception as e:
+        print(f"Заказ {invoice_id}: проверка логина Steam не удалась ({_hide(e)[:120]}), продолжаю")
+
+    # цена
+    body = {"currency": currency, "amount": f"{amount:.2f}"}
+    try:
+        quote = epinby_post("/steam-topup/quote", body) or {}
+        price = float(quote.get("price"))
+    except EpinbyError as e:
+        _set_status(invoice_id, status="manual", error=f"{e.code} {e.message}")
+        hint = " (сумма вне лимитов EpinBy)" if e.code == "AMOUNT_OUT_OF_RANGE" else \
+            " (пополнение Steam в EpinBy сейчас выключено)" if e.code == "SERVICE_DISABLED" else ""
+        _notify(f"❗ Заказ {invoice_id}: {what} — EpinBy не дал цену: {e.code} {e.message}{hint}. "
+                f"Выдайте вручную." + _balance_line())
+        return
+    except (TypeError, ValueError):
+        _set_status(invoice_id, status="manual", error="нет цены в ответе")
+        _notify(f"❗ Заказ {invoice_id}: {what} — EpinBy вернул ответ без цены, выдайте вручную.")
+        return
+    receive = quote.get("will_receive")
+    receive_text = f"\nПридёт на аккаунт: {float(receive):g} {currency}" if receive else ""
+
+    # защита: не покупаем дороже, чем заплатил покупатель (ошибка в опциях, не та валюта и т.п.)
+    paid_usd = None if resume else _steam_paid_usd(info)
+    margin = ""
+    if paid_usd:
+        margin = f"\nПокупатель заплатил ≈ ${paid_usd:.2f}, прибыль до комиссии ≈ ${paid_usd - price:.2f}"
+        if price > paid_usd * float(product.get("max_cost_share", 1.0)):
+            _set_status(invoice_id, status="manual", error="себестоимость выше оплаты")
+            _notify(f"❗ Заказ {invoice_id}: {what} стоит ${price:.2f} в EpinBy, а покупатель заплатил "
+                    f"≈ ${paid_usd:.2f}. Не покупаю — проверьте валюту и сумму, выдайте вручную.")
+            return
+
+    if dry:
+        _set_status(invoice_id, status="dry_run")
+        _notify(f"🧪 Тест. Заказ {invoice_id}: {what}.\nСтоимость в EpinBy: ${price:.2f}{receive_text}{margin}\n"
+                f"Ничего не куплено (STEAM_DRY_RUN=1)." + _balance_line())
+        return
+
+    _set_status(invoice_id, status="in_progress")
+    order, err = None, None
+    for attempt in range(NET_RETRIES):
+        try:
+            order = epinby_post("/steam-topup/order", dict(body, steam_login=login),
+                                idem_key=f"ggsel-{invoice_id}-steam")
+            break
+        except EpinbyError as e:
+            if e.code == "INSUFFICIENT_FUNDS":
+                _notify("💸 На балансе EpinBy не хватает денег! Пополните баланс.")
+            err = f"{e.code} {e.message}"
+            break
+        except Exception as e:
+            err = f"{UNSURE} сеть: {_hide(e)[:150]}"
+            time.sleep(min(90, 5 * (attempt + 1)))
+
+    if order:
+        oid = order.get("order_id")
+        status = _wait_steam(oid, order.get("status"), notice=lambda m: _notify(
+            f"⏳ Заказ {invoice_id}: {what} — EpinBy #{oid} в обработке уже {m} мин. "
+            f"Жду дальше, вручную не выдавайте."))
+        if status == "COMPLETED":
+            _set_status(invoice_id, status="done")
+            _send_chat(invoice_id, MSG_DONE)
+            _notify(f"✅ Заказ {invoice_id} выдан автоматически: {what} (${price:.2f}, EpinBy #{oid})."
+                    + _balance_line())
+            return
+        err = f"EpinBy #{oid}: статус {status}"
+        if status == "TIMEOUT":
+            err = f"{UNSURE} {err} — заказ мог пройти, проверьте в EpinBy"
+
+    _set_status(invoice_id, status="manual", error=err)
+    _send_error_chat(invoice_id, MSG_MANUAL)
+    _notify(f"❗ Заказ {invoice_id}: {what} не выдано.\nПричина: {err}\n"
+            f"Проверьте в EpinBy и доделайте вручную." + _balance_line())
+
+
+def _wait_steam(order_id, status, notice=None):
+    status = (status or "").upper()
+    if status in EP_DONE | EP_FAILED:
+        return "COMPLETED" if status in EP_DONE else status
+    status = _poll(lambda: epinby_get(f"/steam-topup/order/{order_id}").get("status"), EP_DONE | EP_FAILED,
+                   f"EpinBy Steam #{order_id}", notice)
+    return "COMPLETED" if status in EP_DONE else status
+
+
+def _steam_startup_report():
+    items = [v for k, v in (_config or {}).get("ggsel_products", {}).items()
+             if not k.startswith("_") and v.get("kind") == "steam_topup"]
+    if not items or not EPINBY_KEY:
+        return ""
+    mode = "🧪 тест" if _steam_dry(items[0]) else "🟢 боевой"
+    try:
+        cfg = epinby_get("/steam-topup/config") or {}
+        curs = [c.get("code") for c in cfg.get("currencies") or [] if c.get("enabled", True)]
+        state = "работает" if cfg.get("enabled", True) else "⚠️ ВЫКЛЮЧЕН в EpinBy"
+        return f"🎮 Steam (EpinBy): {mode} режим, сервис {state}, валюты: {', '.join(map(str, curs)) or '?'}"
+    except Exception as e:
+        return f"🎮 Steam (EpinBy): {mode} режим, ⚠️ настройки не получены ({_hide(e)[:100]})"
 
 
 # ---------------------------------------------------------------- G2Bulk

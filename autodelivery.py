@@ -1554,7 +1554,36 @@ def parse_id_server(id_text, server_text):
     return pid, sid
 
 
+def _single_pick(product, item_text):
+    """Вариант из поля «желаемый товар» («💎 500+65 X2 ...»): если там другой пакет, чем у карточки,
+    берём карточку-настройку с этим пакетом. -> (ключ настройки или None, товар-настройка или None, ошибка)"""
+    m = re.search(r"(\d+)\s*\+\s*(\d+)", _PRICE_TAIL.sub("", str(item_text or "")))
+    if not m:
+        return None, product, None
+    pack = f"{m.group(1)}+{m.group(2)}"
+    if str(product.get("pack") or "") == pack:
+        return None, product, None
+    for k, v in _config.get("ggsel_products", {}).items():
+        if not k.startswith("_") and v.get("kind") == "epinby_single" and str(v.get("pack") or "") == pack \
+                and v.get("category_match") == product.get("category_match"):
+            return k, v, None
+    return None, None, f"выбран пакет «{pack}», для него нет настройки"
+
+
 def _deliver_single(invoice_id, product, info, resume=None):
+    if resume and resume.get("single_key"):
+        product = _config.get("ggsel_products", {}).get(resume["single_key"]) or product
+    if not resume and product.get("item_option"):
+        item_text = _find_option(_options(info or {}), product["item_option"])
+        key, picked, err = _single_pick(product, item_text)
+        if err:
+            _set_status(invoice_id, status="manual", error=err)
+            _notify(f"❗ Автовыдача, заказ {invoice_id} ({product.get('title', '')}): {err}. Выдайте вручную.\n"
+                    f"Опции: {_options(info or {})}")
+            return
+        if key:
+            product = picked
+            _set_status(invoice_id, single_key=key)
     title = product.get("title", "")
     dry = _mix_dry(product)
     need_server = bool(product.get("server_option"))
@@ -1564,7 +1593,8 @@ def _deliver_single(invoice_id, product, info, resume=None):
     else:
         options = _options(info or {})
         id_opts = [(n, v) for n, v in options
-                   if not (need_server and _option_name_match(n, product["server_option"]))]
+                   if not (need_server and _option_name_match(n, product["server_option"]))
+                   and not (product.get("item_option") and _option_name_match(n, product["item_option"]))]
         id_text = _find_option(id_opts, product.get("id_option", "id"))
         server_text = _find_option(options, product["server_option"]) if need_server else None
         if not id_text and server_text and len(re.findall(r"\d+", server_text)) >= 2:

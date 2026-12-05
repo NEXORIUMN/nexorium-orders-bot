@@ -569,12 +569,14 @@
       "category_prefer": "global",
       "name_regex": "(?<!\\d)50\\s*\\+\\s*5(?!\\d)",
       "name_exclude": "weekly|twilight|pass|starlight|bundle|russia|росси|\\bru\\b",
-      "id_option": "id|айди",
-      "server_option": "server|сервер|zone|зона|сервак",
+      "id_option": "user id|id|айди",
+      "server_option": "server|сервер|zone|зона",
       "dry_run_env": "MLBB_DRY_RUN",
       "dry_run_default": "0",
       "max_cost_share": 1.0,
-      "name_regex_alt": "(?<![\\d+])55\\s*(?:diamonds?|dm|алмаз)"
+      "name_regex_alt": "(?<![\\d+])55\\s*(?:diamonds?|dm|алмаз)",
+      "pack": "50+5",
+      "item_option": "желаемый товар|товар"
     },
     "103195424": {
       "title": "MLBB 150+15 алмазов (Global)",
@@ -583,12 +585,14 @@
       "category_prefer": "global",
       "name_regex": "(?<!\\d)150\\s*\\+\\s*15(?!\\d)",
       "name_exclude": "weekly|twilight|pass|starlight|bundle|russia|росси|\\bru\\b",
-      "id_option": "id|айди",
-      "server_option": "server|сервер|zone|зона|сервак",
+      "id_option": "user id|id|айди",
+      "server_option": "server|сервер|zone|зона",
       "dry_run_env": "MLBB_DRY_RUN",
       "dry_run_default": "0",
       "max_cost_share": 1.0,
-      "name_regex_alt": "(?<![\\d+])165\\s*(?:diamonds?|dm|алмаз)"
+      "name_regex_alt": "(?<![\\d+])165\\s*(?:diamonds?|dm|алмаз)",
+      "pack": "150+15",
+      "item_option": "желаемый товар|товар"
     },
     "103195431": {
       "title": "MLBB 250+25 алмазов (Global)",
@@ -597,12 +601,14 @@
       "category_prefer": "global",
       "name_regex": "(?<!\\d)250\\s*\\+\\s*25(?!\\d)",
       "name_exclude": "weekly|twilight|pass|starlight|bundle|russia|росси|\\bru\\b",
-      "id_option": "id|айди",
-      "server_option": "server|сервер|zone|зона|сервак",
+      "id_option": "user id|id|айди",
+      "server_option": "server|сервер|zone|зона",
       "dry_run_env": "MLBB_DRY_RUN",
       "dry_run_default": "0",
       "max_cost_share": 1.0,
-      "name_regex_alt": "(?<![\\d+])275\\s*(?:diamonds?|dm|алмаз)"
+      "name_regex_alt": "(?<![\\d+])275\\s*(?:diamonds?|dm|алмаз)",
+      "pack": "250+25",
+      "item_option": "желаемый товар|товар"
     },
     "103195439": {
       "title": "MLBB 500+65 алмазов (Global)",
@@ -611,12 +617,14 @@
       "category_prefer": "global",
       "name_regex": "(?<!\\d)500\\s*\\+\\s*65(?!\\d)",
       "name_exclude": "weekly|twilight|pass|starlight|bundle|russia|росси|\\bru\\b",
-      "id_option": "id|айди",
-      "server_option": "server|сервер|zone|зона|сервак",
+      "id_option": "user id|id|айди",
+      "server_option": "server|сервер|zone|зона",
       "dry_run_env": "MLBB_DRY_RUN",
       "dry_run_default": "0",
       "max_cost_share": 1.0,
-      "name_regex_alt": "(?<![\\d+])565\\s*(?:diamonds?|dm|алмаз)"
+      "name_regex_alt": "(?<![\\d+])565\\s*(?:diamonds?|dm|алмаз)",
+      "pack": "500+65",
+      "item_option": "желаемый товар|товар"
     }
   }
 }

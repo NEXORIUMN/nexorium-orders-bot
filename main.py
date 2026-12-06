@@ -15,6 +15,10 @@
     G2BULK_DRY_RUN   - 1 = товары G2Bulk в тесте (по умолчанию), 0 = боевой режим
     DRY_RUN          - 1 = тест без покупок (по умолчанию), 0 = боевой режим
     STATE_DIR        - папка Volume на Railway, чтобы состояние не терялось при перезапуске
+
+Команды в Telegram (см. pending.py):
+    /pending         - заказы в статусе доставки «ожидает» за выбранный период
+    /order <номер>   - статус одного заказа
 """
 
 import functools
@@ -23,11 +27,13 @@ import html
 import json
 import os
 import sys
+import threading
 import time
 
 import requests
 
 import autodelivery
+import pending
 
 print = functools.partial(print, flush=True)  # чтобы логи появлялись сразу
 
@@ -47,6 +53,7 @@ TOKEN_LIFETIME = 60 * 60
 
 _token = None
 _token_time = 0.0
+_login_lock = threading.Lock()  # команды и основной цикл работают в разных потоках
 
 
 def hide(text):
@@ -80,16 +87,17 @@ def login():
 
 
 def get_token():
-    if _token is None or time.time() - _token_time > TOKEN_LIFETIME:
-        login()
-    return _token
+    with _login_lock:
+        if _token is None or time.time() - _token_time > TOKEN_LIFETIME:
+            login()
+        return _token
 
 
-def get_last_sales():
+def get_last_sales(top=None):
     global _token
     r = requests.get(
         f"{API_BASE}/seller-last-sales",
-        params={"token": get_token(), "seller_id": SELLER_ID, "top": TOP},
+        params={"token": get_token(), "seller_id": SELLER_ID, "top": top or TOP},
         headers={"Accept": "application/json"},
         timeout=20,
     )
@@ -257,6 +265,11 @@ def main():
         seen = [sale_id(s) for s in sales if sale_id(s)]
         save_seen(seen)
 
+    pending.record_sales(sales)
+    pending.setup(tg_token=TG_TOKEN, chat_id=TG_CHAT_ID, get_last_sales=get_last_sales,
+                  get_order_info=get_order_info, notify=notify, hide=hide, money=money,
+                  seen_ids=seen)
+
     print("Работаю.")
     delay = BACKOFF_START
     errors = 0
@@ -266,6 +279,7 @@ def main():
             if errors >= 3:
                 notify("✅ Связь с GGSel восстановлена.")
             errors, delay = 0, BACKOFF_START
+            pending.record_sales(sales)
             new = [s for s in sales if sale_id(s) and sale_id(s) not in seen]
             for sale in reversed(new):
                 info = get_order_info(sale_id(sale))

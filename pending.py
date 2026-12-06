@@ -1,0 +1,856 @@
+"""
+Команды бота в Telegram: подсчёт заказов GGSel в статусе доставки «ожидает».
+
+    /pending            — кнопки выбора периода (сегодня, вчера, 7/30 дней, всё время, календарь)
+    /pending 01.12      — за один день
+    /pending 01.12-05.12 (или 01.12.2026-05.12.2026, 7, 30, сегодня, вчера, все)
+    /order 12345678     — статус одного заказа
+
+Команды принимаются из группы заказов (TG_CHAT_ID) и в личке от участников этой группы.
+
+У GGSel нет запроса «все продажи за период», поэтому бот сам ведёт журнал заказов с датами
+(orders_log.json в STATE_DIR) и для каждого заказа из периода спрашивает у GGSel его статус.
+Заказы, которые уже доставлены / подтверждены / возвращены, запоминаются и повторно не проверяются.
+
+Переменные окружения (необязательные):
+    REPORT_TZ_HOURS  - часовой пояс дат в отчёте, по умолчанию 3 (Москва, как в кабинете GGSel)
+    HISTORY_TOP      - сколько последних продаж запрашивать у GGSel при подсчёте (по умолчанию 500)
+    PENDING_MAX      - максимум заказов, проверяемых за один подсчёт (по умолчанию 800)
+"""
+
+import calendar
+import functools
+import html
+import json
+import os
+import re
+import threading
+import time
+from datetime import date, datetime, timedelta, timezone
+
+import requests
+
+print = functools.partial(print, flush=True)
+
+STATE_DIR = os.getenv("STATE_DIR", ".").strip() or "."
+LOG_FILE = os.path.join(STATE_DIR, "orders_log.json")
+CACHE_FILE = os.path.join(STATE_DIR, "order_status.json")
+TZ_HOURS = float(os.getenv("REPORT_TZ_HOURS", "3") or 3)
+TZ = timezone(timedelta(hours=TZ_HOURS))
+TZ_LABEL = "МСК" if TZ_HOURS == 3 else f"UTC{TZ_HOURS:+g}"
+HISTORY_TOP = int(os.getenv("HISTORY_TOP", "500") or 500)
+MAX_CHECK = int(os.getenv("PENDING_MAX", "800") or 800)
+LOG_LIMIT = 20000
+RULE_VERSION = 1           # поменять, если меняется правило статусов: кэш сбросится
+REQUEST_PAUSE = 0.3        # пауза между запросами к GGSel при подсчёте, сек
+BACKFILL_PAUSE = 1.0       # пауза при фоновой подгрузке старых заказов, сек
+LIST_LIMIT = 30            # сколько заказов «ожидает» показывать списком
+
+INVOICE_STATES = {1: "создан", 2: "отменён", 3: "оплачен", 4: "выполнен", 5: "возвращён"}
+MONTHS = ["Январь", "Февраль", "Март", "Апрель", "Май", "Июнь", "Июль", "Август",
+          "Сентябрь", "Октябрь", "Ноябрь", "Декабрь"]
+COMMANDS_PENDING = ("pending", "ozhidaet", "ожидает", "ожидают", "wait")
+COMMANDS_ORDER = ("order", "заказ")
+
+_h = {}                    # функции из main.py
+_file_lock = threading.Lock()
+_busy = threading.Lock()   # одновременно идёт только один подсчёт
+_cal_start = {}            # (chat_id, message_id) -> выбранная начальная дата
+_member_cache = {}         # user_id -> (разрешено, время проверки)
+_bot_username = ""
+_backfill_left = 0
+_history_top = None
+
+
+# ---------------------------------------------------------------- журнал заказов
+
+def _read_json(path, default):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def _write_json(path, data):
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+        os.replace(tmp, path)
+    except Exception as e:
+        print("Команды: не удалось сохранить", os.path.basename(path), e)
+
+
+def _load_log():
+    data = _read_json(LOG_FILE, {})
+    return data if isinstance(data, dict) else {}
+
+
+def _save_log(log):
+    if len(log) > LOG_LIMIT:
+        items = sorted(log.items(), key=lambda kv: kv[1].get("added", 0))[-LOG_LIMIT:]
+        log = dict(items)
+    _write_json(LOG_FILE, log)
+
+
+def record_sales(sales):
+    """Запоминает заказы из списка продаж GGSel (номер, дата, товар). Вызывается из main.py."""
+    try:
+        changed = False
+        with _file_lock:
+            log = _load_log()
+            for sale in sales or []:
+                inv = str(sale.get("invoice_id") or sale.get("id") or sale.get("inv") or "")
+                if not inv:
+                    continue
+                product = sale.get("product") or {}
+                rec = log.get(inv) or {"added": time.time()}
+                new = {
+                    "d": sale.get("date") or rec.get("d"),
+                    "n": product.get("name") or sale.get("name") or rec.get("n"),
+                    "p": str(product.get("id") or sale.get("product_id") or rec.get("p") or ""),
+                }
+                if any(rec.get(k) != v for k, v in new.items()) or inv not in log:
+                    rec.update(new)
+                    log[inv] = rec
+                    changed = True
+            if changed:
+                _save_log(log)
+    except Exception as e:
+        print("Команды: не удалось записать заказы в журнал:", _hide(e)[:200])
+
+
+def _fill_log_fields(inv, **fields):
+    """Дописывает в журнал только недостающие поля заказа."""
+    with _file_lock:
+        log = _load_log()
+        rec = log.get(inv) or {"added": time.time()}
+        for k, v in fields.items():
+            if v and not rec.get(k):
+                rec[k] = v
+        log[inv] = rec
+        _save_log(log)
+
+
+def _load_cache():
+    data = _read_json(CACHE_FILE, {})
+    if not isinstance(data, dict) or data.get("v") != RULE_VERSION:
+        return {"v": RULE_VERSION, "orders": {}}
+    data.setdefault("orders", {})
+    return data
+
+
+def _cache_final(results):
+    """results: {inv: raw}. Сохраняет только окончательные статусы."""
+    if not results:
+        return
+    with _file_lock:
+        cache = _load_cache()
+        for inv, raw in results.items():
+            cache["orders"][inv] = raw
+        if len(cache["orders"]) > LOG_LIMIT:
+            items = sorted(cache["orders"].items(), key=lambda kv: kv[1].get("t", 0))[-LOG_LIMIT:]
+            cache["orders"] = dict(items)
+        _write_json(CACHE_FILE, cache)
+
+
+# ---------------------------------------------------------------- статус заказа
+
+def _raw_status(info):
+    ucs = info.get("unique_code_state")
+    ucs = ucs if isinstance(ucs, dict) else {}
+    return {
+        "s": info.get("invoice_state"),
+        "u": {k: ucs.get(k) for k in ("state", "date_delivery", "date_confirmed", "date_refuted")},
+        "t": time.time(),
+    }
+
+
+def classify(raw):
+    """Статус доставки заказа по данным GGSel.
+    pending   — оплачен, но не отмечен доставленным («ожидает»)
+    delivered — доставлен, ждёт подтверждения покупателя
+    confirmed — покупатель подтвердил получение
+    completed — выполнен
+    refuted   — покупатель оспорил получение
+    refunded / cancelled / unpaid
+    """
+    try:
+        state = int(raw.get("s"))
+    except (TypeError, ValueError):
+        state = None
+    u = raw.get("u") or {}
+    if state == 2:
+        return "cancelled"
+    if state == 5:
+        return "refunded"
+    if state == 1:
+        return "unpaid"
+    if u.get("date_refuted"):
+        return "refuted"
+    if u.get("date_confirmed"):
+        return "confirmed"
+    if u.get("date_delivery"):
+        return "delivered"
+    if state == 4:
+        return "completed"
+    return "pending"
+
+
+FINAL = {"delivered", "confirmed", "completed", "refunded", "cancelled"}
+STATUS_NAMES = {
+    "pending": "ожидает", "delivered": "доставлен", "confirmed": "подтверждён",
+    "completed": "выполнен", "refuted": "оспорен покупателем", "refunded": "возврат",
+    "cancelled": "отменён", "unpaid": "не оплачен",
+}
+
+
+# ---------------------------------------------------------------- даты
+
+def parse_dt(value):
+    """Дата из GGSel -> datetime без пояса в часовом поясе отчёта. None, если не разобрать."""
+    s = str(value or "").strip()
+    if not s:
+        return None
+    t = re.sub(r"\.\d+", "", s.replace("Z", "+00:00"))
+    dt = None
+    try:
+        dt = datetime.fromisoformat(t)
+    except ValueError:
+        for fmt in ("%d.%m.%Y %H:%M:%S", "%d.%m.%Y %H:%M", "%d.%m.%Y", "%Y-%m-%d %H:%M",
+                    "%d/%m/%Y %H:%M:%S", "%m/%d/%Y %H:%M:%S", "%m/%d/%Y %I:%M:%S %p"):
+            try:
+                dt = datetime.strptime(s, fmt)
+                break
+            except ValueError:
+                continue
+    if dt is None:
+        return None
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(TZ).replace(tzinfo=None)
+    return dt
+
+
+def _today():
+    return datetime.now(TZ).date()
+
+
+def _d(day):
+    return day.strftime("%d.%m")
+
+
+def period_label(start, end):
+    if start is None and end is None:
+        return "всё время"
+    today = _today()
+    if start == end:
+        if start == today:
+            return f"сегодня ({_d(start)})"
+        if start == today - timedelta(days=1):
+            return f"вчера ({_d(start)})"
+        return start.strftime("%d.%m.%Y") if start.year != today.year else _d(start)
+    fmt = "%d.%m.%Y" if start.year != today.year or end.year != today.year else "%d.%m"
+    return f"{start.strftime(fmt)}–{end.strftime(fmt)}"
+
+
+def preset_period(key):
+    today = _today()
+    if key == "today":
+        return today, today
+    if key == "yday":
+        y = today - timedelta(days=1)
+        return y, y
+    if key.isdigit():
+        return today - timedelta(days=int(key) - 1), today
+    if key == "all":
+        return None, None
+    raise ValueError(key)
+
+
+def _parse_day(text, today):
+    m = re.fullmatch(r"(\d{1,2})[./-](\d{1,2})(?:[./-](\d{2,4}))?", text.strip())
+    if not m:
+        raise ValueError(text)
+    day, month = int(m.group(1)), int(m.group(2))
+    if m.group(3):
+        year = int(m.group(3))
+        year += 2000 if year < 100 else 0
+        return date(year, month, day)
+    result = date(today.year, month, day)
+    if result > today:                       # 31.12 в январе — это прошлый год
+        result = date(today.year - 1, month, day)
+    return result
+
+
+def parse_period(args):
+    """Текст после команды -> (start, end). Пустой текст -> None (показать кнопки)."""
+    a = (args or "").strip().lower()
+    if not a:
+        return None
+    today = _today()
+    words = {"сегодня": "today", "today": "today", "вчера": "yday", "yesterday": "yday",
+             "все": "all", "всё": "all", "all": "all", "неделя": "7", "месяц": "30"}
+    if a in words:
+        return preset_period(words[a])
+    if a.isdigit() and 1 <= int(a) <= 366:
+        return preset_period(a)
+    parts = [p for p in re.split(r"\s*(?:—|–|\.\.|\s-\s|\s+по\s+|\s+)\s*", a) if p and p not in ("с", "по")]
+    if len(parts) == 1 and parts[0].count("-") == 1 and "." in parts[0]:
+        parts = parts[0].split("-")
+    if len(parts) == 1:
+        d1 = _parse_day(parts[0], today)
+        return d1, d1
+    if len(parts) == 2:
+        d1, d2 = _parse_day(parts[0], today), _parse_day(parts[1], today)
+        return (d1, d2) if d1 <= d2 else (d2, d1)
+    raise ValueError(args)
+
+
+# ---------------------------------------------------------------- Telegram
+
+def _hide(text):
+    fn = _h.get("hide")
+    return fn(str(text)) if fn else str(text)
+
+
+def tg(method, **payload):
+    r = requests.post(f"https://api.telegram.org/bot{_h['tg_token']}/{method}", json=payload, timeout=30)
+    try:
+        data = r.json()
+    except Exception:
+        data = {}
+    if not data.get("ok"):
+        raise RuntimeError(f"Telegram {method}: {r.status_code} {str(data.get('description') or r.text)[:200]}")
+    return data.get("result")
+
+
+def _send(chat_id, text, markup=None, reply_to=None):
+    payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML", "disable_web_page_preview": True}
+    if markup:
+        payload["reply_markup"] = markup
+    if reply_to:
+        payload["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
+    try:
+        return tg("sendMessage", **payload)
+    except Exception as e:
+        print("Команды:", _hide(e)[:300])
+        return None
+
+
+def _edit(chat_id, message_id, text, markup=None):
+    payload = {"chat_id": chat_id, "message_id": message_id, "text": text,
+               "parse_mode": "HTML", "disable_web_page_preview": True}
+    if markup:
+        payload["reply_markup"] = markup
+    try:
+        tg("editMessageText", **payload)
+        return True
+    except Exception as e:
+        if "not modified" not in str(e):
+            print("Команды:", _hide(e)[:300])
+        return False
+
+
+def _btn(text, data):
+    return {"text": text, "callback_data": data}
+
+
+def period_menu():
+    return {"inline_keyboard": [
+        [_btn("Сегодня", "pd:p:today"), _btn("Вчера", "pd:p:yday")],
+        [_btn("7 дней", "pd:p:7"), _btn("30 дней", "pd:p:30")],
+        [_btn("Всё время", "pd:p:all")],
+        [_btn("📅 Выбрать даты в календаре", f"pd:cal:{_today().strftime('%Y%m')}")],
+    ]}
+
+
+def calendar_markup(year, month, start=None):
+    today = _today()
+    prev_m = (date(year, month, 1) - timedelta(days=1)).strftime("%Y%m")
+    next_first = date(year + (month == 12), month % 12 + 1, 1)
+    rows = [[
+        _btn("◀️", f"pd:cal:{prev_m}"),
+        _btn(f"{MONTHS[month - 1]} {year}", "pd:noop"),
+        _btn("▶️", f"pd:cal:{next_first.strftime('%Y%m')}") if next_first <= today else _btn(" ", "pd:noop"),
+    ], [_btn(w, "pd:noop") for w in ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")]]
+    for week in calendar.Calendar(firstweekday=0).monthdayscalendar(year, month):
+        row = []
+        for day in week:
+            if not day:
+                row.append(_btn(" ", "pd:noop"))
+                continue
+            d = date(year, month, day)
+            if d > today:
+                row.append(_btn("·", "pd:noop"))
+            elif start and d == start:
+                row.append(_btn(f"[{day}]", f"pd:d:{d.strftime('%Y%m%d')}"))
+            else:
+                row.append(_btn(str(day), f"pd:d:{d.strftime('%Y%m%d')}"))
+        rows.append(row)
+    bottom = []
+    if start:
+        bottom.append(_btn(f"Только {_d(start)}", f"pd:r:{start.strftime('%Y%m%d')}:{start.strftime('%Y%m%d')}"))
+    bottom.append(_btn("↩️ Назад", "pd:menu"))
+    rows.append(bottom)
+    return {"inline_keyboard": rows}
+
+
+def _report_markup(start, end, preset=None):
+    if preset:
+        again = f"pd:p:{preset}"
+    else:
+        again = f"pd:r:{start.strftime('%Y%m%d')}:{end.strftime('%Y%m%d')}"
+    return {"inline_keyboard": [[_btn("🔄 Обновить", again), _btn("📅 Другой период", "pd:menu")]]}
+
+
+# ---------------------------------------------------------------- доступ
+
+def _allowed(chat, user):
+    if str(chat.get("id")) == str(_h["chat_id"]):
+        return True
+    if chat.get("type") != "private" or not user:
+        return False
+    uid = user.get("id")
+    cached = _member_cache.get(uid)
+    if cached and time.time() - cached[1] < 600:
+        return cached[0]
+    ok = False
+    try:
+        member = tg("getChatMember", chat_id=_h["chat_id"], user_id=uid)
+        status = member.get("status")
+        ok = status in ("creator", "administrator", "member") or (status == "restricted" and member.get("is_member"))
+    except Exception as e:
+        print("Команды: не удалось проверить участника группы:", _hide(e)[:200])
+    _member_cache[uid] = (ok, time.time())
+    return ok
+
+
+# ---------------------------------------------------------------- подсчёт
+
+def _fetch_history():
+    """Последние продажи из GGSel в журнал (большой top, если GGSel разрешает)."""
+    global _history_top
+    tops = [_history_top] if _history_top else [HISTORY_TOP, 100]
+    for top in tops:
+        try:
+            sales = _h["get_last_sales"](top)
+            record_sales(sales)
+            _history_top = top
+            return
+        except Exception as e:
+            print(f"Команды: продажи (top={top}) не получены:", _hide(e)[:200])
+    _history_top = None
+
+
+def _money(value, currency):
+    fn = _h.get("money")
+    return fn(value, currency) if fn else f"{value} {currency or ''}".strip()
+
+
+def count_pending(start, end, progress=None):
+    """Считает заказы за период. Возвращает словарь с итогами."""
+    _fetch_history()
+    log = _load_log()
+    cache = _load_cache()["orders"]
+    in_range, earliest, undated = [], None, 0
+    for inv, rec in log.items():
+        dt = parse_dt(rec.get("d"))
+        if dt is None:
+            undated += 1
+            continue
+        if earliest is None or dt < earliest:
+            earliest = dt
+        if (start is None or dt.date() >= start) and (end is None or dt.date() <= end):
+            in_range.append((dt, inv, rec))
+    in_range.sort()
+    skipped = 0
+    to_check = [x for x in in_range if x[1] not in cache]
+    if len(to_check) > MAX_CHECK:
+        skipped = len(to_check) - MAX_CHECK
+        keep = {inv for _, inv, _ in to_check[-MAX_CHECK:]}
+        in_range = [x for x in in_range if x[1] in cache or x[1] in keep]
+        to_check = to_check[-MAX_CHECK:]
+
+    counts, pending, failed, final_new = {}, [], [], {}
+    checked = 0
+    errors_in_row = 0
+    for dt, inv, rec in in_range:
+        raw = cache.get(inv)
+        info = None
+        if raw is None:
+            checked += 1
+            if progress:
+                progress(checked, len(to_check))
+            info = _h["get_order_info"](inv)
+            time.sleep(REQUEST_PAUSE)
+            if info is None:
+                failed.append(inv)
+                errors_in_row += 1
+                if errors_in_row >= 5:
+                    time.sleep(5)
+                if errors_in_row >= 25:
+                    raise RuntimeError("GGSel не отдаёт подробности заказов, попробуйте позже")
+                continue
+            errors_in_row = 0
+            raw = _raw_status(info)
+            if classify(raw) in FINAL:
+                final_new[inv] = raw
+            if len(final_new) >= 50:
+                _cache_final(final_new)
+                final_new = {}
+        status = classify(raw)
+        counts[status] = counts.get(status, 0) + 1
+        if status in ("pending", "refuted"):
+            pending.append({
+                "inv": inv, "dt": dt, "status": status,
+                "name": rec.get("n") or (info or {}).get("name") or "Товар",
+                "amount": (info or {}).get("amount"), "currency": (info or {}).get("currency_type"),
+            })
+    _cache_final(final_new)
+    return {"counts": counts, "pending": pending, "failed": failed, "total": len(in_range),
+            "earliest": earliest, "skipped": skipped, "undated": undated}
+
+
+def format_report(start, end, res):
+    limit = LIST_LIMIT
+    while True:
+        text = _format_report(start, end, res, limit)
+        if len(text) <= 4000 or limit <= 5:
+            return text[:4090]
+        limit -= 5
+
+
+def _format_report(start, end, res, list_limit):
+    pend = [p for p in res["pending"] if p["status"] == "pending"]
+    refuted = [p for p in res["pending"] if p["status"] == "refuted"]
+    label = period_label(start, end)
+    lines = []
+    if pend:
+        lines.append(f"⏳ <b>Ожидают доставки: {len(pend)}</b>")
+    else:
+        lines.append("✅ <b>Заказов в статусе «ожидает» нет</b>")
+    lines.append(f"Период: {html.escape(label)} ({TZ_LABEL})")
+
+    def row(p):
+        name = str(p["name"])
+        name = name if len(name) <= 45 else name[:44] + "…"
+        s = f"• <code>{p['inv']}</code> · {p['dt'].strftime('%d.%m %H:%M')} · {html.escape(name)}"
+        if p.get("amount") is not None:
+            s += f" · {html.escape(_money(p['amount'], p.get('currency')))}"
+        return s
+
+    if pend:
+        lines.append("")
+        lines.extend(row(p) for p in pend[:list_limit])
+        if len(pend) > list_limit:
+            lines.append(f"…и ещё {len(pend) - list_limit}")
+        sums = {}
+        for p in pend:
+            if p.get("amount") is not None:
+                try:
+                    cur = p.get("currency") or ""
+                    sums[cur] = sums.get(cur, 0) + float(p["amount"])
+                except (TypeError, ValueError):
+                    pass
+        if sums:
+            total = ", ".join(_money(round(v, 2), c) for c, v in sums.items())
+            lines.append(f"Сумма: {html.escape(total)}")
+    if refuted:
+        lines.append("")
+        lines.append(f"⚠️ <b>Покупатель оспорил получение: {len(refuted)}</b>")
+        lines.extend(row(p) for p in refuted[:10])
+
+    c = res["counts"]
+    parts = []
+    for key, name in (("delivered", "доставлено"), ("confirmed", "подтверждено"),
+                      ("completed", "выполнено"), ("refunded", "возвратов"),
+                      ("cancelled", "отменено"), ("unpaid", "не оплачено")):
+        if c.get(key):
+            parts.append(f"{name} {c[key]}")
+    lines.append("")
+    lines.append(f"Всего заказов за период: {res['total']}" + (f" — {', '.join(parts)}" if parts else ""))
+    if res["failed"]:
+        shown = ", ".join(res["failed"][:5]) + (" …" if len(res["failed"]) > 5 else "")
+        lines.append(f"❗ Не удалось проверить: {len(res['failed'])} ({shown})")
+    if res["skipped"]:
+        lines.append(f"ℹ️ Слишком много заказов: самые старые {res['skipped']} не проверены, выберите период короче.")
+    earliest = res["earliest"]
+    if earliest and (start is None or earliest.date() > start):
+        lines.append(f"ℹ️ Бот знает заказы с {earliest.strftime('%d.%m.%Y')}, более ранние не учтены.")
+    if _backfill_left:
+        lines.append(f"ℹ️ Подгружаю старые заказы (осталось {_backfill_left}), итог может быть неполным.")
+    return "\n".join(lines)
+
+
+def _run_count(chat_id, message_id, start, end, preset=None):
+    if not _busy.acquire(blocking=False):
+        _send(chat_id, "⏳ Уже считаю, подождите пару минут.")
+        return
+    label = period_label(start, end)
+    text = f"⏳ Считаю заказы «ожидает» за {html.escape(label)}…"
+    if message_id:
+        _edit(chat_id, message_id, text)
+    else:
+        msg = _send(chat_id, text)
+        message_id = msg and msg.get("message_id")
+
+    def work():
+        try:
+            last = [0.0]
+
+            def progress(done, total):
+                if message_id and time.time() - last[0] > 3:
+                    last[0] = time.time()
+                    _edit(chat_id, message_id, f"{text}\nПроверяю заказы в GGSel: {done} из {total}")
+
+            res = count_pending(start, end, progress)
+            report = format_report(start, end, res)
+            markup = _report_markup(start, end, preset) if (preset or start) else _report_markup(start, end, "all")
+            if not (message_id and _edit(chat_id, message_id, report, markup)):
+                _send(chat_id, report, markup)
+        except Exception as e:
+            print("Команды: подсчёт не удался:", _hide(e)[:300])
+            err = f"❗ Не удалось посчитать: {html.escape(_hide(e)[:200])}"
+            if not (message_id and _edit(chat_id, message_id, err, period_menu())):
+                _send(chat_id, err)
+        finally:
+            _busy.release()
+
+    threading.Thread(target=work, daemon=True).start()
+
+
+def _order_text(inv):
+    info = _h["get_order_info"](inv)
+    if info is None:
+        return f"❗ Заказ {html.escape(inv)}: GGSel не отдал подробности (проверьте номер)."
+    raw = _raw_status(info)
+    rec = _load_log().get(inv) or {}
+    u = raw["u"]
+    try:
+        state = int(raw["s"])
+    except (TypeError, ValueError):
+        state = raw["s"]
+    name = rec.get("n") or info.get("name") or "—"
+    lines = [
+        f"📦 <b>Заказ {html.escape(inv)}</b>",
+        f"Товар: {html.escape(str(name))}",
+        f"Статус доставки: <b>{STATUS_NAMES.get(classify(raw), classify(raw))}</b>",
+        f"Счёт: {html.escape(str(INVOICE_STATES.get(state, state)))}",
+        f"Дата: {html.escape(str(rec.get('d') or info.get('date_pay') or info.get('purchase_date') or '—'))}",
+    ]
+    if info.get("amount") is not None:
+        lines.append(f"Сумма: {html.escape(_money(info['amount'], info.get('currency_type')))}")
+    for key, title in (("date_delivery", "Доставлен"), ("date_confirmed", "Подтверждён"),
+                       ("date_refuted", "Оспорен")):
+        if u.get(key):
+            lines.append(f"{title}: {html.escape(str(u[key]))}")
+    lines.append(f"<i>GGSel: invoice_state={html.escape(str(raw['s']))}, "
+                 f"code_state={html.escape(str(u.get('state')))}</i>")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- обработка сообщений
+
+HELP = (
+    "<b>Команды</b>\n"
+    "/pending — заказы GGSel в статусе «ожидает» (выбор периода кнопками)\n"
+    "/pending 05.12 — за один день\n"
+    "/pending 01.12-05.12 — за период\n"
+    "/pending 7 — за последние 7 дней\n"
+    "/order 12345678 — статус одного заказа"
+)
+
+
+def _handle_message(msg):
+    if time.time() - msg.get("date", 0) > 600:      # старые команды после простоя не выполняем
+        return
+    text = (msg.get("text") or "").strip()
+    if not text.startswith("/"):
+        return
+    head, _, args = text.partition(" ")
+    cmd, _, mention = head[1:].partition("@")
+    if mention and _bot_username and mention.lower() != _bot_username.lower():
+        return
+    cmd = cmd.lower()
+    chat, user = msg.get("chat") or {}, msg.get("from")
+    known = cmd in COMMANDS_PENDING or cmd in COMMANDS_ORDER or cmd in ("start", "help")
+    if not known:
+        return
+    if not _allowed(chat, user):
+        if chat.get("type") == "private":
+            _send(chat["id"], "Нет доступа: команды доступны только участникам группы заказов.")
+        return
+    chat_id = chat["id"]
+    if cmd in ("start", "help"):
+        _send(chat_id, HELP)
+        return
+    if cmd in COMMANDS_ORDER:
+        inv = re.sub(r"\D", "", args)
+        if not inv:
+            _send(chat_id, "Напишите номер заказа: /order 12345678", reply_to=msg.get("message_id"))
+            return
+        _send(chat_id, _order_text(inv), reply_to=msg.get("message_id"))
+        return
+    try:
+        period = parse_period(args)
+    except Exception:
+        _send(chat_id, "Не понял даты. Примеры:\n/pending 05.12\n/pending 01.12-05.12\n/pending 7",
+              reply_to=msg.get("message_id"))
+        return
+    if period is None:
+        _send(chat_id, "За какой период посчитать заказы в статусе «ожидает»?", period_menu())
+        return
+    _run_count(chat_id, None, period[0], period[1])
+
+
+def _handle_callback(cb):
+    data = cb.get("data") or ""
+    msg = cb.get("message") or {}
+    chat = msg.get("chat") or {}
+    try:
+        tg("answerCallbackQuery", callback_query_id=cb["id"])
+    except Exception:
+        pass
+    if not data.startswith("pd:") or not chat:
+        return
+    if not _allowed(chat, cb.get("from")):
+        return
+    chat_id, mid = chat["id"], msg.get("message_id")
+    parts = data.split(":")
+    kind = parts[1] if len(parts) > 1 else ""
+    if kind == "noop":
+        return
+    if kind == "menu":
+        _cal_start.pop((chat_id, mid), None)
+        _edit(chat_id, mid, "За какой период посчитать заказы в статусе «ожидает»?", period_menu())
+    elif kind == "p":
+        start, end = preset_period(parts[2])
+        _run_count(chat_id, mid, start, end, preset=parts[2])
+    elif kind == "cal":
+        ym = parts[2]
+        start = _cal_start.get((chat_id, mid))
+        hint = (f"Начало: <b>{_d(start)}</b>. Теперь выберите конечную дату." if start
+                else "Выберите <b>начальную</b> дату периода.")
+        _edit(chat_id, mid, hint, calendar_markup(int(ym[:4]), int(ym[4:6]), start))
+    elif kind == "d":
+        day = datetime.strptime(parts[2], "%Y%m%d").date()
+        start = _cal_start.get((chat_id, mid))
+        if start is None:
+            _cal_start[(chat_id, mid)] = day
+            _edit(chat_id, mid, f"Начало: <b>{_d(day)}</b>. Теперь выберите конечную дату.",
+                  calendar_markup(day.year, day.month, day))
+        else:
+            _cal_start.pop((chat_id, mid), None)
+            start, end = (start, day) if start <= day else (day, start)
+            _run_count(chat_id, mid, start, end)
+    elif kind == "r":
+        _cal_start.pop((chat_id, mid), None)
+        start = datetime.strptime(parts[2], "%Y%m%d").date()
+        end = datetime.strptime(parts[3], "%Y%m%d").date()
+        _run_count(chat_id, mid, start, end)
+
+
+def _poll_loop():
+    global _bot_username
+    try:
+        hook = tg("getWebhookInfo")
+        if hook.get("url"):
+            print("Команды: у бота настроен вебхук, команды выключены.")
+            _h["notify"]("⚠️ Команды бота заказов выключены: у этого токена настроен вебхук другим сервисом.")
+            return
+    except Exception as e:
+        print("Команды:", _hide(e)[:200])
+    try:
+        _bot_username = tg("getMe").get("username") or ""
+    except Exception as e:
+        print("Команды:", _hide(e)[:200])
+    try:
+        cmds = [{"command": "pending", "description": "Заказы в статусе «ожидает» за период"},
+                {"command": "order", "description": "Статус заказа по номеру"}]
+        tg("setMyCommands", commands=cmds)
+    except Exception as e:
+        print("Команды:", _hide(e)[:200])
+    print(f"Команды: жду команды в Telegram (@{_bot_username}).")
+
+    offset, conflict_since, delay = None, None, 5
+    while True:
+        try:
+            payload = {"timeout": 50, "allowed_updates": ["message", "callback_query"]}
+            if offset is not None:
+                payload["offset"] = offset
+            r = requests.post(f"https://api.telegram.org/bot{_h['tg_token']}/getUpdates",
+                              json=payload, timeout=65)
+            if r.status_code == 409:
+                # бывает пару секунд при перезапуске на Railway; если дольше — токен занят другим ботом
+                conflict_since = conflict_since or time.time()
+                if time.time() - conflict_since > 300:
+                    print("Команды: токен бота уже принимает команды в другой программе, выключаю команды.")
+                    _h["notify"]("⚠️ Команды бота заказов (/pending) выключены: этот токен бота уже "
+                                 "получает сообщения в другой программе.")
+                    return
+                time.sleep(15)
+                continue
+            conflict_since = None
+            data = r.json()
+            if not data.get("ok"):
+                print("Команды: getUpdates:", _hide(str(data))[:200])
+                time.sleep(delay)
+                delay = min(delay * 2, 300)
+                continue
+            delay = 5
+            for upd in data.get("result") or []:
+                offset = upd["update_id"] + 1
+                try:
+                    if "callback_query" in upd:
+                        _handle_callback(upd["callback_query"])
+                    elif "message" in upd:
+                        _handle_message(upd["message"])
+                except Exception as e:
+                    print("Команды: ошибка обработки:", _hide(e)[:300])
+        except Exception as e:
+            print("Команды: нет связи с Telegram:", _hide(e)[:200])
+            time.sleep(delay)
+            delay = min(delay * 2, 300)
+
+
+# ---------------------------------------------------------------- старые заказы
+
+def _backfill(seen_ids):
+    """Один раз подгружает даты заказов, о которых бот уже уведомлял, но которых нет в журнале."""
+    global _backfill_left
+    log = _load_log()
+    todo = [str(i) for i in seen_ids if str(i) and str(i) not in log]
+    if not todo:
+        return
+    _backfill_left = len(todo)
+    print(f"Команды: подгружаю даты {len(todo)} старых заказов.")
+    final = {}
+    for inv in reversed(todo):          # сначала свежие
+        info = _h["get_order_info"](inv)
+        _backfill_left -= 1
+        if info is not None:
+            raw = _raw_status(info)
+            when = info.get("date_pay") or info.get("purchase_date")
+            _fill_log_fields(inv, d=when, n=info.get("name"), p=str(info.get("item_id") or ""))
+            if classify(raw) in FINAL:
+                final[inv] = raw
+            if len(final) >= 50:
+                _cache_final(final)
+                final = {}
+        time.sleep(BACKFILL_PAUSE)
+    _cache_final(final)
+    _backfill_left = 0
+    print("Команды: старые заказы подгружены.")
+
+
+# ---------------------------------------------------------------- запуск
+
+def setup(tg_token, chat_id, get_last_sales, get_order_info, notify, hide, money=None, seen_ids=None):
+    """Вызывается из main.py: запускает приём команд в отдельном потоке."""
+    _h.update(tg_token=tg_token, chat_id=chat_id, get_last_sales=get_last_sales,
+              get_order_info=get_order_info, notify=notify, hide=hide, money=money)
+    threading.Thread(target=_poll_loop, daemon=True).start()
+    if seen_ids:
+        threading.Thread(target=_backfill, args=(list(seen_ids),), daemon=True).start()

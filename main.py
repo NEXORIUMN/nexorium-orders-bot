@@ -132,7 +132,12 @@ def get_order_info(invoice_id):
         if not r.ok:
             print(f"Заказ {invoice_id}: подробности не получены, код {r.status_code}: {r.text[:200]}")
             return None
-        return r.json().get("content") or None
+        data = r.json()
+        content = data.get("content") or None
+        if isinstance(content, dict):
+            # поля вне content (для диагностики /order ... raw)
+            content["_root"] = {k: v for k, v in data.items() if k != "content"}
+        return content
     except Exception as e:
         print(f"Заказ {invoice_id}: подробности не получены:", hide(e)[:200])
         return None

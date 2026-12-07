@@ -623,10 +623,25 @@ def _run_count(chat_id, message_id, start, end, preset=None):
     threading.Thread(target=work, daemon=True).start()
 
 
-def _order_text(inv):
+def _order_raw_text(inv, info):
+    """Все поля ответа GGSel по заказу, кроме данных покупателя и опций (для сверки статусов)."""
+    hidden = {"buyer_info", "options", "query_string"}
+    lines = [f"🔎 <b>Заказ {html.escape(inv)} — все поля GGSel</b>"]
+    for key in sorted(info):
+        if key in hidden:
+            lines.append(f"{html.escape(key)}: (скрыто)")
+            continue
+        value = json.dumps(info[key], ensure_ascii=False, default=str)
+        lines.append(f"{html.escape(key)}: {html.escape(value[:300])}")
+    return "\n".join(lines)[:4000]
+
+
+def _order_text(inv, raw_mode=False):
     info = _h["get_order_info"](inv)
     if info is None:
         return f"❗ Заказ {html.escape(inv)}: GGSel не отдал подробности (проверьте номер)."
+    if raw_mode:
+        return _order_raw_text(inv, info)
     raw = _raw_status(info)
     rec = _load_log().get(inv) or {}
     u = raw["u"]
@@ -745,8 +760,9 @@ def _handle_message(msg):
         if not invs:
             _send(chat_id, "Напишите номер заказа: /order 12345678", reply_to=msg.get("message_id"))
             return
+        raw_mode = bool(re.search(r"\b(raw|все|full)\b", args.lower()))
         for inv in invs:
-            _send(chat_id, _order_text(inv), reply_to=msg.get("message_id"))
+            _send(chat_id, _order_text(inv, raw_mode), reply_to=msg.get("message_id"))
         return
     if cmd in COMMANDS_STARS:
         inv = re.sub(r"\D", "", args)

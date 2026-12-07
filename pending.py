@@ -52,6 +52,7 @@ MONTHS = ["Январь", "Февраль", "Март", "Апрель", "Май"
 COMMANDS_PENDING = ("pending", "ozhidaet", "ожидает", "ожидают", "wait")
 COMMANDS_ORDER = ("order", "заказ")
 COMMANDS_FRAGMENT = ("fragment", "фрагмент")
+COMMANDS_STARS = ("stars", "звезды", "звёзды")
 
 _h = {}                    # функции из main.py
 _file_lock = threading.Lock()
@@ -662,7 +663,8 @@ HELP = (
     "/pending 7 — за последние 7 дней\n"
     "/order 12345678 — статус одного заказа\n"
     "/fragment — проверить Fragment: кошелёк, баланс, вход\n"
-    "/fragment @username 50 — тест покупки звёзд без оплаты (счёт создаётся, но не оплачивается)"
+    "/fragment @username 50 — тест покупки звёзд без оплаты (счёт создаётся, но не оплачивается)\n"
+    "/stars 12345678 — выдать звёзды по заказу через Fragment, если автовыдача не прошла (с оплатой!)"
 )
 
 
@@ -705,7 +707,7 @@ def _fragment_command(chat_id, args, reply_to):
     if q.get("short"):
         lines.append(f"⚠️ Не хватит денег: {q['short']}")
     mode = autodelivery.DRY_RUN or fragment_stars.DRY_RUN
-    lines.append("Режим: 🧪 тест (FRAGMENT_DRY_RUN=1)" if mode else "Режим: 🟢 боевой")
+    lines.append("Режим: 🧪 тест (FRAGMENT_DRY_RUN=1)" if mode else "Режим: 🟢 боевой (этот тест ничего не оплачивал)")
     send("\n".join(lines))
 
 
@@ -722,7 +724,7 @@ def _handle_message(msg):
     cmd = cmd.lower()
     chat, user = msg.get("chat") or {}, msg.get("from")
     known = (cmd in COMMANDS_PENDING or cmd in COMMANDS_ORDER or cmd in COMMANDS_FRAGMENT
-             or cmd in ("start", "help"))
+             or cmd in COMMANDS_STARS or cmd in ("start", "help"))
     if not known:
         return
     if not _allowed(chat, user):
@@ -739,6 +741,21 @@ def _handle_message(msg):
             _send(chat_id, "Напишите номер заказа: /order 12345678", reply_to=msg.get("message_id"))
             return
         _send(chat_id, _order_text(inv), reply_to=msg.get("message_id"))
+        return
+    if cmd in COMMANDS_STARS:
+        inv = re.sub(r"\D", "", args)
+        if not inv:
+            _send(chat_id, "Напишите номер заказа: /stars 12345678", reply_to=msg.get("message_id"))
+            return
+
+        def work_stars():
+            import autodelivery
+            try:
+                text = autodelivery.retry_stars(inv)
+            except Exception as e:
+                text = f"❌ /stars: ошибка {_hide(e)[:200]}"
+            _send(chat_id, html.escape(text), reply_to=msg.get("message_id"))
+        threading.Thread(target=work_stars, daemon=True).start()
         return
     if cmd in COMMANDS_FRAGMENT:
         def work():
@@ -824,7 +841,8 @@ def _poll_loop():
     try:
         cmds = [{"command": "pending", "description": "Заказы в статусе «ожидает» за период"},
                 {"command": "order", "description": "Статус заказа по номеру"},
-                {"command": "fragment", "description": "Проверка Fragment (звёзды), без оплаты"}]
+                {"command": "fragment", "description": "Проверка Fragment (звёзды), без оплаты"},
+                {"command": "stars", "description": "Выдать звёзды по заказу через Fragment (с оплатой)"}]
         tg("setMyCommands", commands=cmds)
     except Exception as e:
         print("Команды:", _hide(e)[:200])

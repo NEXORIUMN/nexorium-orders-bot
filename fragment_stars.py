@@ -13,9 +13,9 @@ EpinBy дешевле), заказ уходит в EpinBy. Если транза
     FRAGMENT_COOKIES     - куки fragment.com: строка заголовка Cookie (или JSON из Cookie-Editor).
                            Нужны stel_token и stel_ton_token (появляется после «Connect TON»).
     TONCENTER_API_KEY    - ключ из бота @toncenter (сеть Mainnet)
-    FRAGMENT_DRY_RUN     - "1" (по умолчанию): тест. Бот проверяет получателя, создаёт счёт на
-                           Fragment и показывает цену, но ничего не платит; заказ выдаётся через
-                           EpinBy как раньше. "0": боевой режим. Общий DRY_RUN=1 тоже включает тест.
+    FRAGMENT_DRY_RUN     - "0" (по умолчанию): боевой режим. "1": тест — бот проверяет получателя,
+                           создаёт счёт на Fragment и показывает цену, но ничего не платит; заказ
+                           выдаётся через EpinBy. Общий DRY_RUN=1 тоже включает тест.
     FRAGMENT_PAY         - "ton" (по умолчанию, платить GRAM) или "usdt" (USDT в сети TON;
                            немного GRAM всё равно нужно на комиссию сети)
     FRAGMENT_CHEAPEST    - "on" (по умолчанию): если EpinBy в этот момент дешевле — выдать через EpinBy
@@ -58,7 +58,7 @@ SEED = parse_seed(os.getenv("TON_SEED", ""))
 WALLET_ADDRESS = os.getenv("TON_WALLET_ADDRESS", "").strip()
 API_KEY = os.getenv("TONCENTER_API_KEY", "").strip()
 COOKIES_RAW = os.getenv("FRAGMENT_COOKIES", "").strip()
-DRY_RUN = _flag("FRAGMENT_DRY_RUN", "1")
+DRY_RUN = _flag("FRAGMENT_DRY_RUN", "0")
 PAY_USDT = os.getenv("FRAGMENT_PAY", "ton").strip().lower() in ("usdt", "usdt_ton")
 CHEAPEST = _flag("FRAGMENT_CHEAPEST", "on")
 SHOW_SENDER = _flag("FRAGMENT_SHOW_SENDER", "off")
@@ -507,7 +507,7 @@ def startup_report(global_dry_run):
     except Exception as e:
         return f"⚠️ Fragment: библиотека pyfragment не загрузилась ({e}). Звёзды выдаю через EpinBy."
     test = DRY_RUN or global_dry_run
-    mode = ("🧪 тест: считаю цену на Fragment, выдаю через EpinBy (FRAGMENT_DRY_RUN=0 — боевой)"
+    mode = ("🧪 тест: считаю цену на Fragment, выдаю через EpinBy (FRAGMENT_DRY_RUN=1)"
             if test else "🟢 боевой: звёзды через Fragment, EpinBy запасной")
     try:
         gram_bal, usdt_bal, state, login_error = _run(_status(), timeout=90)

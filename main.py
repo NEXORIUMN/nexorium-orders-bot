@@ -18,7 +18,7 @@
 
 Telegram Stars напрямую через Fragment (см. fragment_stars.py):
     TON_SEED, TON_WALLET_ADDRESS, FRAGMENT_COOKIES, TONCENTER_API_KEY
-    FRAGMENT_DRY_RUN - 1 = тест (по умолчанию), 0 = Fragment основной, EpinBy запасной
+    FRAGMENT_DRY_RUN - 0 = Fragment основной, EpinBy запасной (по умолчанию), 1 = тест
 
 Команды в Telegram (см. pending.py):
     /pending         - заказы в статусе доставки «ожидает» за выбранный период

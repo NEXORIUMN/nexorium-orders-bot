@@ -648,8 +648,13 @@ def _order_text(inv):
                        ("date_refuted", "Оспорен")):
         if u.get(key):
             lines.append(f"{title}: {html.escape(str(u[key]))}")
-    lines.append(f"<i>GGSel: invoice_state={html.escape(str(raw['s']))}, "
-                 f"code_state={html.escape(str(u.get('state')))}</i>")
+    ucs = info.get("unique_code_state")
+    ucs = ucs if isinstance(ucs, dict) else {}
+    debug = (f"invoice_state={raw['s']}, code_state={u.get('state')}, "
+             f"date_check={ucs.get('date_check')}, date_delivery={ucs.get('date_delivery')}, "
+             f"lock_state={info.get('lock_state')}, day_lock={info.get('day_lock')}, "
+             f"item_id={info.get('item_id')}, ucs={'есть' if info.get('unique_code_state') is not None else 'нет'}")
+    lines.append(f"<i>GGSel: {html.escape(debug)}</i>")
     return "\n".join(lines)
 
 
@@ -736,11 +741,12 @@ def _handle_message(msg):
         _send(chat_id, HELP)
         return
     if cmd in COMMANDS_ORDER:
-        inv = re.sub(r"\D", "", args)
-        if not inv:
+        invs = re.findall(r"\d{5,}", args)[:5]   # можно несколько номеров через пробел
+        if not invs:
             _send(chat_id, "Напишите номер заказа: /order 12345678", reply_to=msg.get("message_id"))
             return
-        _send(chat_id, _order_text(inv), reply_to=msg.get("message_id"))
+        for inv in invs:
+            _send(chat_id, _order_text(inv), reply_to=msg.get("message_id"))
         return
     if cmd in COMMANDS_STARS:
         inv = re.sub(r"\D", "", args)

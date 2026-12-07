@@ -1,0 +1,487 @@
+"""
+Telegram Stars напрямую через Fragment (fragment.com): бот сам платит со своего TON-кошелька.
+
+Используется в autodelivery.py для товаров "kind": "tg_stars". EpinBy остаётся запасным:
+если Fragment отказал ДО оплаты (куки устарели, не хватает денег на кошельке, нужен KYC,
+EpinBy дешевле), заказ уходит в EpinBy. Если транзакция уже подписана и отправлена —
+запасного нет, только сообщение в группу: иначе можно выдать звёзды дважды.
+
+Переменные окружения (сид и куки — только в Railway Variables, не в коде и не в чатах):
+    TON_SEED             - сид-фраза кошелька (слова через пробел)
+    TON_WALLET_ADDRESS   - адрес этого кошелька (UQ...). По нему бот сам определяет версию
+                           кошелька и тип сид-фразы и проверяет, что сид от того же кошелька.
+    FRAGMENT_COOKIES     - куки fragment.com: строка заголовка Cookie (или JSON из Cookie-Editor).
+                           Нужны stel_token и stel_ton_token (появляется после «Connect TON»).
+    TONCENTER_API_KEY    - ключ из бота @toncenter (сеть Mainnet)
+    FRAGMENT_DRY_RUN     - "1" (по умолчанию): тест. Бот проверяет получателя, создаёт счёт на
+                           Fragment и показывает цену, но ничего не платит; заказ выдаётся через
+                           EpinBy как раньше. "0": боевой режим. Общий DRY_RUN=1 тоже включает тест.
+    FRAGMENT_PAY         - "ton" (по умолчанию, платить GRAM) или "usdt" (USDT в сети TON;
+                           немного GRAM всё равно нужно на комиссию сети)
+    FRAGMENT_CHEAPEST    - "on" (по умолчанию): если EpinBy в этот момент дешевле — выдать через EpinBy
+    FRAGMENT_LOW_BALANCE - порог баланса кошелька (в GRAM, при FRAGMENT_PAY=usdt — в USDT), по умолчанию 10
+    FRAGMENT_SHOW_SENDER - "on": показывать получателю, от кого звёзды (по умолчанию анонимно)
+    TON_WALLET_VERSION, TON_MNEMONIC_TYPE - задать вручную вместо автоопределения (обычно не нужно)
+"""
+
+import asyncio
+import concurrent.futures
+import functools
+import json
+import os
+import threading
+import time
+from decimal import Decimal
+
+print = functools.partial(print, flush=True)
+
+
+def _flag(name, default):
+    value = os.getenv(name, "").strip().lower() or default
+    return value not in ("0", "off", "false", "no")
+
+
+def _decimal(name, default):
+    try:
+        return Decimal(os.getenv(name, "").strip() or default)
+    except Exception:
+        return Decimal(default)
+
+
+SEED = " ".join(os.getenv("TON_SEED", "").split())
+WALLET_ADDRESS = os.getenv("TON_WALLET_ADDRESS", "").strip()
+API_KEY = os.getenv("TONCENTER_API_KEY", "").strip()
+COOKIES_RAW = os.getenv("FRAGMENT_COOKIES", "").strip()
+DRY_RUN = _flag("FRAGMENT_DRY_RUN", "1")
+PAY_USDT = os.getenv("FRAGMENT_PAY", "ton").strip().lower() in ("usdt", "usdt_ton")
+CHEAPEST = _flag("FRAGMENT_CHEAPEST", "on")
+SHOW_SENDER = _flag("FRAGMENT_SHOW_SENDER", "off")
+LOW_BALANCE = _decimal("FRAGMENT_LOW_BALANCE", "10")
+WALLET_VERSION = os.getenv("TON_WALLET_VERSION", "").strip()
+MNEMONIC_TYPE = os.getenv("TON_MNEMONIC_TYPE", "").strip().lower()
+
+GAS_RESERVE = Decimal("0.1")   # GRAM на комиссию сети сверх цены звёзд
+CONFIRM_WAIT = 180             # сек ждём подтверждения Fragment после оплаты
+HISTORY_WAIT = 10 * 60         # потом ещё столько проверяем историю покупок на Fragment
+BUY_TIMEOUT = 20 * 60          # дольше одна покупка идти не может
+# (версия кошелька, тип сид-фразы): Keeper/Tonkeeper — W5 или v4r2, обычная TON-фраза или
+# мультичейн (BIP-39); Gram Wallet / кошелёк в Telegram — TG
+WALLET_COMBOS = [("V5R1", "ton"), ("V4R2", "ton"), ("V5R1", "multichain"),
+                 ("V4R2", "multichain"), ("TG", "multichain")]
+
+
+def parse_cookies(raw):
+    """Строка заголовка Cookie, JSON-объект или JSON-список Cookie-Editor -> {имя: значение} (только stel_*)."""
+    raw = (raw or "").strip()
+    if not raw:
+        return {}
+    data = None
+    if raw[:1] in "[{":
+        try:
+            data = json.loads(raw)
+        except Exception:
+            data = None
+    cookies = {}
+    if isinstance(data, dict):
+        cookies = {str(k): str(v) for k, v in data.items()}
+    elif isinstance(data, list):
+        for item in data:
+            if isinstance(item, dict) and item.get("name"):
+                cookies[str(item["name"])] = str(item.get("value", ""))
+    else:
+        text = raw[7:] if raw.lower().startswith("cookie:") else raw
+        for part in text.split(";"):
+            if "=" in part:
+                name, value = part.split("=", 1)
+                cookies[name.strip()] = value.strip()
+    # чужие куки (Cloudflare и т.п.) привязаны к браузеру — не отправляем
+    return {k: v for k, v in cookies.items() if k.startswith("stel_") and v}
+
+
+COOKIES = parse_cookies(COOKIES_RAW)
+
+
+def missing():
+    """Каких переменных не хватает (пусто — всё задано)."""
+    miss = []
+    if not SEED:
+        miss.append("TON_SEED")
+    if not WALLET_ADDRESS and not WALLET_VERSION:
+        miss.append("TON_WALLET_ADDRESS")
+    if not API_KEY:
+        miss.append("TONCENTER_API_KEY")
+    if not COOKIES_RAW:
+        miss.append("FRAGMENT_COOKIES")
+    else:
+        lost = [k for k in ("stel_token", "stel_ton_token") if k not in COOKIES]
+        if lost:
+            miss.append("FRAGMENT_COOKIES (нет " + ", ".join(lost) + ")")
+    return miss
+
+
+def configured():
+    return not missing()
+
+
+def touched():
+    """Начата ли настройка Fragment (хоть одна переменная задана)."""
+    return bool(SEED or WALLET_ADDRESS or API_KEY or COOKIES_RAW)
+
+
+def secrets():
+    return [s for s in [SEED, API_KEY, *COOKIES.values()] if s and len(s) >= 8]
+
+
+def _hide(text):
+    text = str(text)
+    for secret in secrets():
+        text = text.replace(secret, "***")
+    return text
+
+
+# ---------------------------------------------------------------- фоновый цикл asyncio
+
+_loop = None
+_loop_lock = threading.Lock()
+_buy_lock = threading.Lock()   # одна покупка за раз (seqno кошелька)
+_client = None
+_wallet = None                 # (версия, тип фразы)
+_address = None                # адрес кошелька UQ...
+
+
+def _run(coro, timeout):
+    global _loop
+    with _loop_lock:
+        if _loop is None:
+            _loop = asyncio.new_event_loop()
+            threading.Thread(target=_loop.run_forever, name="fragment-loop", daemon=True).start()
+    return asyncio.run_coroutine_threadsafe(coro, _loop).result(timeout)
+
+
+def _raw(addr):
+    from ton_core import Address
+    return Address(str(addr).strip()).to_str(False, False)
+
+
+def _friendly(addr):
+    from ton_core import Address
+    return Address(str(addr).strip()).to_str(True, True, False)
+
+
+def _new_client(version, mnemonic_type):
+    from pyfragment import FragmentClient
+    return FragmentClient(seed=SEED, api_key=API_KEY, cookies=COOKIES, wallet_version=version,
+                          mnemonic_type=mnemonic_type or None, api_provider="toncenter",
+                          confirm_timeout=CONFIRM_WAIT)
+
+
+class SetupError(Exception):
+    pass
+
+
+def detect_wallet():
+    """(версия, тип фразы), при которых сид-фраза даёт адрес TON_WALLET_ADDRESS."""
+    if WALLET_VERSION:
+        return WALLET_VERSION, MNEMONIC_TYPE or None
+    try:
+        target = _raw(WALLET_ADDRESS)
+    except Exception:
+        raise SetupError("TON_WALLET_ADDRESS не похож на адрес TON — скопируйте адрес GRAM из кошелька")
+    for version, phrase in WALLET_COMBOS:
+        if MNEMONIC_TYPE and phrase != MNEMONIC_TYPE:
+            continue
+        try:
+            if _raw(_new_client(version, phrase).ton_wallet.address) == target:
+                return version, phrase
+        except Exception:
+            continue
+    raise SetupError("сид-фраза TON_SEED не от кошелька TON_WALLET_ADDRESS — проверьте слова "
+                     "и что адрес скопирован из раздела GRAM того же кошелька")
+
+
+async def _get_client():
+    global _client, _wallet, _address
+    if _client is None:
+        if _wallet is None:
+            _wallet = detect_wallet()
+        client = _new_client(*_wallet)
+        _address = _friendly(client.ton_wallet.address)
+        _client = client
+    return _client
+
+
+def wallet_link():
+    return f"https://tonviewer.com/{_address or WALLET_ADDRESS}"
+
+
+def wallet_label():
+    version = (_wallet or ("", ""))[0]
+    name = {"V5R1": "W5", "V4R2": "v4r2", "TG": "кошелёк Telegram"}.get(version, version)
+    addr = _address or WALLET_ADDRESS
+    short = f"{addr[:4]}…{addr[-4:]}" if len(addr) > 10 else addr
+    return f"{short} ({name})" if name else short
+
+
+def _reason(e):
+    """Понятная причина ошибки Fragment по-русски."""
+    try:
+        import pyfragment.exceptions as E
+    except Exception:
+        return _hide(f"{type(e).__name__}: {e}")[:300]
+    if isinstance(e, (E.SessionExpiredError, E.CookieError)):
+        return "куки Fragment устарели или кошелёк отключён от Fragment — обновите FRAGMENT_COOKIES"
+    if isinstance(e, E.VerificationError):
+        return "Fragment требует KYC-верификацию аккаунта"
+    if isinstance(e, SetupError):
+        return str(e)
+    if isinstance(e, E.UserNotFoundError):
+        return "получатель не найден на Fragment"
+    if isinstance(e, E.AmountError):
+        return _hide(f"Fragment не принимает такое количество: {e}")[:300]
+    if isinstance(e, (E.NetworkError, E.HTTPStatusError, E.ServerError)):
+        return _hide(f"Fragment не отвечает: {e}")[:300]
+    if isinstance(e, E.ProviderError):
+        return _hide(f"toncenter не ответил: {e}")[:300]
+    return _hide(f"{type(e).__name__}: {e}")[:300]
+
+
+def _pay_method():
+    from pyfragment.enums import PaymentMethod
+    return PaymentMethod.USDT_GRAM if PAY_USDT else PaymentMethod.GRAM
+
+
+def _same_user(a, b):
+    return str(a or "").lstrip("@").lower() == str(b or "").lstrip("@").lower()
+
+
+async def _price(client, amount):
+    """(цена в GRAM, примерно в $) за amount звёзд по данным Fragment."""
+    from pyfragment.domains.purchases.parser import parse_gram_price, parse_stars_packages
+    from pyfragment.domains.purchases.stars import STARS_FLOW
+    result = await STARS_FLOW.prices(client, quantity=amount)
+    gram = parse_gram_price(str(result.get("cur_price", "")))
+    usd = None
+    packages = parse_stars_packages(str(result.get("options_html", "")))
+    sum_gram = sum((p.gram for p in packages), Decimal(0))
+    sum_usd = sum((p.usd for p in packages), Decimal(0))
+    if gram and sum_gram > 0:
+        usd = (gram * sum_usd / sum_gram).quantize(Decimal("0.01"))
+    return gram, usd
+
+
+async def _balance(client):
+    wallet = await client.get_wallet()
+    return wallet.gram_balance, wallet.usdt_balance, wallet.state
+
+
+def _enough(gram_balance, usdt_balance, gram, usd):
+    """None — денег хватает, иначе текст причины."""
+    if PAY_USDT:
+        if usdt_balance is None:
+            return "не удалось узнать баланс USDT"
+        if usd is not None and usdt_balance < usd * Decimal("1.02"):
+            return f"на кошельке {usdt_balance} USDT, нужно ≈{usd}"
+        if gram_balance < GAS_RESERVE:
+            return f"на кошельке {gram_balance} GRAM — не хватит на комиссию сети"
+        return None
+    if gram is None:
+        return "Fragment не показал цену"
+    if gram_balance < gram + GAS_RESERVE:
+        return f"на кошельке {gram_balance:.2f} GRAM, нужно {gram + GAS_RESERVE:.2f}"
+    return None
+
+
+async def _history_count(client, username, amount):
+    try:
+        history = await client.get_stars_history()
+    except Exception:
+        return None
+    return sum(1 for h in history if _same_user(h.username, username) and h.stars == amount)
+
+
+async def _wait_history(client, username, amount, before):
+    """После оплаты без подтверждения: появилась ли покупка в истории Fragment."""
+    if before is None:
+        return False
+    deadline = time.monotonic() + HISTORY_WAIT
+    while time.monotonic() < deadline:
+        count = await _history_count(client, username, amount)
+        if count is not None and count > before:
+            return True
+        await asyncio.sleep(30)
+    return False
+
+
+# ---------------------------------------------------------------- тест без оплаты
+
+async def _quote(username, amount):
+    from pyfragment.domains.payments.invoice import create_invoice, request_transaction
+    from pyfragment.domains.purchases.stars import STARS_FLOW
+    from pyfragment.exceptions import UserNotFoundError
+    from pyfragment.utils.transaction import extract_message, unsigned_int
+    client = await _get_client()
+    try:
+        recipient = await client.check_stars_recipient(username)
+    except UserNotFoundError:
+        return {"ok": False, "bad_username": True, "error": "получатель не найден на Fragment"}
+    gram, usd = await _price(client, amount)
+    gram_bal, usdt_bal, state = await _balance(client)
+    # Счёт на Fragment создаётся, но не оплачивается (сам истечёт): так видно, что куки,
+    # кошелёк и KYC в порядке и сколько именно спишется.
+    await STARS_FLOW.open(client)
+    req_id = await create_invoice(client, STARS_FLOW, {"recipient": recipient.recipient, "quantity": amount,
+                                                       "payment_method": _pay_method()})
+    tx = await request_transaction(client, STARS_FLOW, req_id, {"show_sender": int(SHOW_SENDER)})
+    to_pay = None
+    if not PAY_USDT:
+        to_pay = Decimal(unsigned_int(extract_message(tx).get("amount"))) / Decimal(10 ** 9)
+    return {"ok": True, "gram": gram, "usd": usd, "to_pay": to_pay, "gram_balance": gram_bal,
+            "usdt_balance": usdt_bal, "state": state,
+            "short": _enough(gram_bal, usdt_bal, to_pay or gram, usd)}
+
+
+def quote(username, amount):
+    """Всё, кроме оплаты. {"ok": True, gram, usd, to_pay, gram_balance, ...} или {"ok": False, "error"}."""
+    with _buy_lock:
+        try:
+            return _run(_quote(username, amount), timeout=180)
+        except Exception as e:
+            return {"ok": False, "error": _reason(e)}
+
+
+# ---------------------------------------------------------------- покупка
+
+async def _buy(username, amount, on_paying, compare_usd, stage):
+    from pyfragment.exceptions import UserNotFoundError
+    client = await _get_client()
+    res = {"status": "skip", "username": username, "amount": amount}
+
+    try:
+        await client.check_stars_recipient(username)
+    except UserNotFoundError:
+        return {**res, "status": "bad_username", "error": "получатель не найден на Fragment"}
+    except Exception as e:
+        return {**res, "error": _reason(e)}
+
+    try:
+        gram, usd = await _price(client, amount)
+        gram_bal, usdt_bal, _state = await _balance(client)
+    except Exception as e:
+        return {**res, "error": _reason(e)}
+    res.update(gram=gram, usd=usd)
+    short = _enough(gram_bal, usdt_bal, gram, usd)
+    if short:
+        return {**res, "error": "не хватает денег: " + short, "low_funds": True}
+    if CHEAPEST and compare_usd is not None and usd is not None and Decimal(str(compare_usd)) < usd:
+        return {**res, "error": f"EpinBy дешевле (${compare_usd} против ≈${usd} на Fragment)", "cheaper": True}
+
+    before = await _history_count(client, username, amount)
+
+    async def hook(intent):
+        # вызывается после подписи, перед отправкой: сначала записываем, потом платим
+        on_paying(intent.msg_hash)
+        stage["msg"] = intent.msg_hash
+
+    client.on_transfer_prepared = hook
+    try:
+        result = await client.purchase_stars(username, amount, show_sender=SHOW_SENDER,
+                                             payment_method=_pay_method())
+    except Exception as e:
+        if stage.get("msg"):
+            return {**res, "status": "unknown", "msg_hash": stage["msg"], "error": _reason(e)}
+        if isinstance(e, UserNotFoundError):
+            return {**res, "status": "bad_username", "error": "получатель не найден на Fragment"}
+        return {**res, "error": _reason(e)}
+    finally:
+        client.on_transfer_prepared = None
+
+    res.update(msg_hash=result.transaction_id)
+    try:
+        res["balance_after"] = (await _balance(client))[1 if PAY_USDT else 0]
+    except Exception:
+        pass
+    if result.confirmed:
+        return {**res, "status": "done"}
+    if await _wait_history(client, username, amount, before):
+        return {**res, "status": "done", "via_history": True}
+    return {**res, "status": "unconfirmed"}
+
+
+def buy(username, amount, on_paying, compare_usd=None):
+    """
+    Покупка amount звёзд для username. on_paying(msg_hash) вызывается прямо перед отправкой денег.
+    status: done | bad_username | skip (денег не тратили — можно через EpinBy) |
+            unconfirmed (оплачено, Fragment не подтвердил) | unknown (непонятно, ушли ли деньги).
+    """
+    stage = {"msg": None}
+    with _buy_lock:
+        try:
+            return _run(_buy(username, amount, on_paying, compare_usd, stage), timeout=BUY_TIMEOUT)
+        except concurrent.futures.TimeoutError:
+            return {"status": "unknown", "msg_hash": stage["msg"], "username": username, "amount": amount,
+                    "error": "Fragment не ответил вовремя"}
+        except Exception as e:
+            status = "unknown" if stage["msg"] else "skip"
+            return {"status": status, "msg_hash": stage["msg"], "username": username, "amount": amount,
+                    "error": _reason(e)}
+
+
+# ---------------------------------------------------------------- отчёт при запуске
+
+async def _status():
+    from pyfragment.constants.fragment import STARS_PAGE
+    client = await _get_client()
+    gram_bal, usdt_bal, state = await _balance(client)
+    login_error = None
+    try:
+        await client.fetch_page(STARS_PAGE)
+    except Exception as e:
+        login_error = _reason(e)
+    return gram_bal, usdt_bal, state, login_error
+
+
+def balance_line():
+    """Строка с балансом кошелька для отчётов в группу."""
+    try:
+        gram_bal, usdt_bal, _state = _run(_get_client_balance(), timeout=60)
+    except Exception as e:
+        return f"\n💎 Кошелёк Fragment: баланс не получен ({_reason(e)[:100]})"
+    return _balance_text(gram_bal, usdt_bal)
+
+
+async def _get_client_balance():
+    return await _balance(await _get_client())
+
+
+def _balance_text(gram_bal, usdt_bal):
+    line = f"\n💎 Кошелёк Fragment: {gram_bal:.2f} GRAM"
+    if PAY_USDT:
+        line += f", {usdt_bal if usdt_bal is not None else '?'} USDT"
+    low = (usdt_bal if PAY_USDT else gram_bal)
+    if low is not None and low < LOW_BALANCE:
+        line += f"\n⚠️ На кошельке меньше {LOW_BALANCE} {'USDT' if PAY_USDT else 'GRAM'} — пора пополнить!"
+    return line
+
+
+def startup_report(global_dry_run):
+    if not touched():
+        return None
+    miss = missing()
+    if miss:
+        return "⭐ Fragment не подключён — не хватает: " + ", ".join(miss) + ". Звёзды выдаю через EpinBy."
+    try:
+        import pyfragment  # noqa: F401
+    except Exception as e:
+        return f"⚠️ Fragment: библиотека pyfragment не загрузилась ({e}). Звёзды выдаю через EpinBy."
+    test = DRY_RUN or global_dry_run
+    mode = ("🧪 тест: считаю цену на Fragment, выдаю через EpinBy (FRAGMENT_DRY_RUN=0 — боевой)"
+            if test else "🟢 боевой: звёзды через Fragment, EpinBy запасной")
+    try:
+        gram_bal, usdt_bal, state, login_error = _run(_status(), timeout=90)
+    except Exception as e:
+        return f"⭐ Fragment: {mode}\n⚠️ Проверка не удалась: {_reason(e)}"
+    text = f"⭐ Fragment: {mode}\nКошелёк: {wallet_label()}" + _balance_text(gram_bal, usdt_bal)
+    if state and str(state).lower() not in ("active",):
+        text += f"\nСостояние кошелька: {state} (активируется при первой оплате)"
+    text += "\nВход на Fragment: " + ("✅" if not login_error else f"❌ {login_error}")
+    return text

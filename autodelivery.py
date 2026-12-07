@@ -35,6 +35,12 @@
 Пополнение Steam по логину (EpinBy, "kind": "steam_topup"):
     STEAM_DRY_RUN   - "1": тестовый режим для Steam. По умолчанию — как dry_run_default
                       в products.json (сейчас "0", боевой). Общий DRY_RUN=1 тоже включает тест.
+
+Telegram Stars напрямую через Fragment (см. fragment_stars.py): TON_SEED, TON_WALLET_ADDRESS,
+FRAGMENT_COOKIES, TONCENTER_API_KEY. Пока они не заданы, звёзды идут через EpinBy, как раньше.
+    FRAGMENT_DRY_RUN - "1" (по умолчанию): тест — цена Fragment в группу, выдача через EpinBy.
+                       "0": Fragment основной, EpinBy запасной (только если Fragment отказал до оплаты).
+    Карточке звёзд в products.json можно поставить "fragment": false — тогда она только через EpinBy.
 """
 
 import functools
@@ -46,6 +52,7 @@ import time
 
 import requests
 
+import fragment_stars
 import g2bulk
 
 print = functools.partial(print, flush=True)
@@ -194,6 +201,12 @@ def setup(notify, send_chat, hide):
         report = f"⚠️ Запасной G2Bulk для UC: проверка не удалась ({_hide(e)[:120]})"
     if report:
         text += "\n\n" + report
+    try:
+        report = fragment_stars.startup_report(DRY_RUN)
+    except Exception as e:
+        report = f"⚠️ Fragment: проверка не удалась ({_hide(e)[:120]})"
+    if report:
+        text += "\n\n" + report
     notify(text)
     _resume_unfinished()
 
@@ -205,7 +218,7 @@ def is_on():
 def _hide(text):
     fn = _hooks.get("hide")
     text = str(text)
-    for secret in (EPINBY_KEY, g2bulk.KEY):
+    for secret in (EPINBY_KEY, g2bulk.KEY, *fragment_stars.secrets()):
         if secret:
             text = text.replace(secret, "***")
     return fn(text) if fn else text
@@ -1162,6 +1175,106 @@ def _deliver_stars(invoice_id, product, info, resume=None):
             return
         _set_status(invoice_id, status="new", player_id=username, amount=amount, plan=[amount])
 
+    use_fragment = fragment_stars.configured() and product.get("fragment", True) is not False
+    if resume:
+        if resume.get("fragment_stage") == "paying":
+            # бот упал между подписью и ответом сети — деньги могли уйти
+            _set_status(invoice_id, status="manual", error="перезапуск во время оплаты Fragment")
+            _notify(f"❗ Заказ {invoice_id}: {amount} ⭐ для {username} — бот перезапустился во время оплаты "
+                    f"через Fragment. Проверьте, ушли ли деньги: {fragment_stars.wallet_link()}\n"
+                    f"EpinBy не трогал, при необходимости доделайте вручную.")
+            return
+        if resume.get("route") != "fragment":
+            use_fragment = False  # заказ уже шёл через EpinBy (или начат до Fragment) — продолжаем там же
+    if use_fragment:
+        if DRY_RUN or fragment_stars.DRY_RUN:
+            _fragment_stars_test(invoice_id, username, amount)
+        elif _deliver_stars_fragment(invoice_id, username, amount):
+            return
+    _deliver_stars_epinby(invoice_id, username, amount)
+
+
+def _epinby_stars_price(amount):
+    """Цена EpinBy в $ за amount звёзд или None."""
+    if not EPINBY_KEY:
+        return None
+    try:
+        return epinby_post("/telegram-stars/quote", {"stars_amount": amount}).get("reseller_price_usd")
+    except Exception as e:
+        print("EpinBy: цена звёзд не получена:", _hide(e)[:150])
+        return None
+
+
+def _gram(value):
+    return f"{value:.4f} GRAM" if value is not None else "? GRAM"
+
+
+def _fragment_stars_test(invoice_id, username, amount):
+    """Тест Fragment: счёт создаётся, но не оплачивается. Сам заказ дальше выдаётся через EpinBy."""
+    q = fragment_stars.quote(username, amount)
+    head = f"🧪 Fragment (тест), заказ {invoice_id}: {amount} ⭐ → {username}"
+    if not q.get("ok"):
+        _notify(f"{head}\nНе получилось: {q.get('error')}\nЗаказ выдаю через EpinBy.")
+        return
+    lines = [head, f"Fragment: {_gram(q.get('to_pay') or q.get('gram'))}"
+             + (f" ≈ ${q['usd']}" if q.get("usd") is not None else "")]
+    epin = _epinby_stars_price(amount)
+    if epin is not None:
+        lines.append(f"EpinBy: ${epin}")
+    if q.get("short"):
+        lines.append(f"⚠️ Сейчас не хватило бы денег: {q['short']}")
+    lines.append("Счёт на Fragment создан, но не оплачен. Заказ выдаю через EpinBy.")
+    _notify("\n".join(lines))
+
+
+def _deliver_stars_fragment(invoice_id, username, amount):
+    """True — заказ обработан здесь (выдан или ждёт ручной проверки); False — выдавать через EpinBy."""
+    _set_status(invoice_id, status="in_progress", route="fragment", fragment_stage="start")
+
+    def on_paying(msg_hash):
+        # пишется до отправки денег: после перезапуска бот увидит, что оплата могла уйти
+        _set_status(invoice_id, fragment_stage="paying", fragment_msg=msg_hash)
+
+    compare = _epinby_stars_price(amount) if fragment_stars.CHEAPEST else None
+    r = fragment_stars.buy(username, amount, on_paying, compare_usd=compare)
+    status = r.get("status")
+    cost = _gram(r.get("gram")) + (f" ≈ ${r['usd']}" if r.get("usd") is not None else "")
+
+    if status == "done":
+        _set_status(invoice_id, status="done", fragment_stage="done")
+        _send_chat(invoice_id, MSG_DONE)
+        note = "\n(Fragment подтвердил через историю покупок)" if r.get("via_history") else ""
+        _notify(f"✅ Заказ {invoice_id} выдан через Fragment: {amount} ⭐ → {username} ({cost})."
+                + note + fragment_stars.balance_line())
+        return True
+
+    if status == "bad_username":
+        _set_status(invoice_id, status="manual", error="неверный username", fragment_stage="none")
+        _send_error_chat(invoice_id, MSG_BAD_USERNAME.format(username=username))
+        _notify(f"⚠️ Заказ {invoice_id}: Fragment не нашёл Telegram {username}. "
+                f"Покупателю не писал, выдайте вручную.")
+        return True
+
+    if status in ("unconfirmed", "unknown"):
+        _set_status(invoice_id, status="manual", fragment_stage="sent" if status == "unconfirmed" else "unknown",
+                    error=str(r.get("error") or status)[:300])
+        what = ("оплата ушла, но Fragment не подтвердил выдачу" if status == "unconfirmed"
+                else "непонятно, ушла ли оплата")
+        _notify(f"❗ Заказ {invoice_id}: {amount} ⭐ для {username} — {what}.\n"
+                + (f"Причина: {r['error']}\n" if r.get("error") else "")
+                + f"Проверьте кошелёк ({fragment_stars.wallet_link()}) и fragment.com/stars/history.\n"
+                f"EpinBy не трогал, чтобы не выдать дважды.")
+        return True
+
+    # денег не тратили — выдаём через EpinBy
+    _set_status(invoice_id, route="epinby", fragment_stage="skipped")
+    icon = "ℹ️" if r.get("cheaper") else "⚠️"
+    _notify(f"{icon} Заказ {invoice_id}: Fragment — {r.get('error')}. Выдаю через EpinBy.")
+    return False
+
+
+def _deliver_stars_epinby(invoice_id, username, amount):
+    _set_status(invoice_id, route="epinby")
     # проверка получателя
     try:
         epinby_post("/telegram-stars/recipient", {"telegram_username": username})

@@ -16,6 +16,10 @@
     DRY_RUN          - 1 = тест без покупок (по умолчанию), 0 = боевой режим
     STATE_DIR        - папка Volume на Railway, чтобы состояние не терялось при перезапуске
 
+Telegram Stars напрямую через Fragment (см. fragment_stars.py):
+    TON_SEED, TON_WALLET_ADDRESS, FRAGMENT_COOKIES, TONCENTER_API_KEY
+    FRAGMENT_DRY_RUN - 1 = тест (по умолчанию), 0 = Fragment основной, EpinBy запасной
+
 Команды в Telegram (см. pending.py):
     /pending         - заказы в статусе доставки «ожидает» за выбранный период
     /order <номер>   - статус одного заказа
@@ -59,7 +63,8 @@ _login_lock = threading.Lock()  # команды и основной цикл р
 def hide(text):
     """Убирает токен и ключ из текста ошибок."""
     text = str(text)
-    for secret in (TG_TOKEN, API_KEY, autodelivery.EPINBY_KEY, autodelivery.g2bulk.KEY):
+    for secret in (TG_TOKEN, API_KEY, autodelivery.EPINBY_KEY, autodelivery.g2bulk.KEY,
+                   *autodelivery.fragment_stars.secrets()):
         if secret:
             text = text.replace(secret, "***")
     return text

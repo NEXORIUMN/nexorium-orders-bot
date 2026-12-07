@@ -29,6 +29,7 @@ import concurrent.futures
 import functools
 import json
 import os
+import re
 import threading
 import time
 from decimal import Decimal
@@ -48,7 +49,12 @@ def _decimal(name, default):
         return Decimal(default)
 
 
-SEED = " ".join(os.getenv("TON_SEED", "").split())
+def parse_seed(raw):
+    """Слова сид-фразы: без номеров («1.», «2)»), запятых, переносов строк; в нижнем регистре."""
+    return " ".join(re.findall(r"[a-z]+", str(raw or "").lower()))
+
+
+SEED = parse_seed(os.getenv("TON_SEED", ""))
 WALLET_ADDRESS = os.getenv("TON_WALLET_ADDRESS", "").strip()
 API_KEY = os.getenv("TONCENTER_API_KEY", "").strip()
 COOKIES_RAW = os.getenv("FRAGMENT_COOKIES", "").strip()
@@ -187,16 +193,43 @@ def detect_wallet():
         target = _raw(WALLET_ADDRESS)
     except Exception:
         raise SetupError("TON_WALLET_ADDRESS не похож на адрес TON — скопируйте адрес GRAM из кошелька")
+    derived = []
     for version, phrase in WALLET_COMBOS:
         if MNEMONIC_TYPE and phrase != MNEMONIC_TYPE:
             continue
         try:
-            if _raw(_new_client(version, phrase).ton_wallet.address) == target:
-                return version, phrase
+            addr = _new_client(version, phrase).ton_wallet.address
         except Exception:
             continue
-    raise SetupError("сид-фраза TON_SEED не от кошелька TON_WALLET_ADDRESS — проверьте слова "
-                     "и что адрес скопирован из раздела GRAM того же кошелька")
+        if _raw(addr) == target:
+            return version, phrase
+        derived.append((version, phrase, _friendly(addr)))
+    raise SetupError(seed_diagnosis(derived))
+
+
+def seed_diagnosis(derived):
+    """Почему сид-фраза не подошла. Слова фразы в текст не попадают — только номера."""
+    from ton_core.contrib.utils import multichain_mnemonic_is_valid, ton_mnemonic_is_valid, words
+    seed = SEED.split()
+    if len(seed) not in (12, 18, 24):
+        return (f"в TON_SEED {len(seed)} слов, а должно быть 12 или 24 — "
+                f"вставьте фразу целиком, слова через пробел")
+    bad = [str(i) for i, w in enumerate(seed, 1) if w not in words]
+    if bad:
+        return (f"в TON_SEED слова №{', №'.join(bad)} написаны с ошибкой (их нет в словаре) — "
+                f"сверьте с Keeper: Настройки → Recovery phrase")
+    if not ton_mnemonic_is_valid(seed) and not multichain_mnemonic_is_valid(seed):
+        return ("все слова TON_SEED есть в словаре, но фраза не сходится — скорее всего, "
+                "одно слово перепутано или порядок слов другой. Сверьте с Keeper по номерам")
+    names = {"V5R1": "W5", "V4R2": "v4r2", "TG": "Telegram"}
+    seen, shown = set(), []
+    for version, _phrase, addr in derived:
+        if addr not in seen:
+            seen.add(addr)
+            shown.append(f"{addr[:6]}…{addr[-4:]} ({names.get(version, version)})")
+    return ("сид-фраза правильная, но это фраза другого кошелька: из неё получаются адреса "
+            + ", ".join(shown[:4]) + f", а в TON_WALLET_ADDRESS — {WALLET_ADDRESS[:6]}…{WALLET_ADDRESS[-4:]}. "
+            "Если в Keeper несколько кошельков — возьмите фразу и адрес GRAM одного и того же")
 
 
 async def _get_client():

@@ -13,7 +13,10 @@
 Заказы, которые уже доставлены / подтверждены / возвращены, запоминаются и повторно не проверяются.
 
 Переменные окружения (необязательные):
-    REPORT_TZ_HOURS  - часовой пояс дат в отчёте, по умолчанию 3 (Москва, как в кабинете GGSel)
+    REPORT_TZ_HOURS  - часовой пояс дат в отчёте, по умолчанию 4 (UTC+4: так кабинет GGSel показывает
+                       даты в браузере продавца). 3 — Москва.
+    GGSEL_CABINET_COOKIES - куки кабинета (см. ggsel_cabinet.py): /pending берёт статус «Доставка»
+                       из кабинета. Без них подсчёт невозможен — обычный API статус не отдаёт.
     HISTORY_TOP      - сколько последних продаж запрашивать у GGSel при подсчёте (по умолчанию 500)
     PENDING_MAX      - максимум заказов, проверяемых за один подсчёт (по умолчанию 800)
 """
@@ -35,7 +38,7 @@ print = functools.partial(print, flush=True)
 STATE_DIR = os.getenv("STATE_DIR", ".").strip() or "."
 LOG_FILE = os.path.join(STATE_DIR, "orders_log.json")
 CACHE_FILE = os.path.join(STATE_DIR, "order_status.json")
-TZ_HOURS = float(os.getenv("REPORT_TZ_HOURS", "3") or 3)
+TZ_HOURS = float(os.getenv("REPORT_TZ_HOURS", "4") or 4)
 TZ = timezone(timedelta(hours=TZ_HOURS))
 TZ_LABEL = "МСК" if TZ_HOURS == 3 else f"UTC{TZ_HOURS:+g}"
 HISTORY_TOP = int(os.getenv("HISTORY_TOP", "500") or 500)
@@ -515,6 +518,38 @@ def count_pending(start, end, progress=None):
             "earliest": earliest, "skipped": skipped, "undated": undated}
 
 
+def count_pending_cabinet(start, end, progress=None):
+    """Подсчёт по кабинету GGSel: там есть настоящий статус доставки (Ожидает / Авто / Доставлен)."""
+    import ggsel_cabinet as cab
+    since = datetime.combine(start, datetime.min.time()) if start else None
+    counts, pend, total, earliest = {}, [], 0, None
+    for order in cab.iter_orders(since, parse_dt, progress):
+        dt = cab.order_date(order, parse_dt)
+        if dt is None:
+            continue
+        if earliest is None or dt < earliest:
+            earliest = dt
+        if (start and dt.date() < start) or (end and dt.date() > end):
+            continue
+        total += 1
+        status = str(order.get("status") or "").lower()
+        delivery = str(order.get("delivery_status") or "").lower()
+        if status in cab.NOT_PAID:
+            key = "refunded" if status in ("refunded", "returned") else (
+                "unpaid" if status in ("created", "new", "unpaid") else "cancelled")
+        else:
+            key = {"pending": "pending", "auto": "auto", "shipped": "delivered"}.get(delivery, delivery or "other")
+        counts[key] = counts.get(key, 0) + 1
+        if key == "pending":
+            pend.append({"inv": str(order.get("number") or order.get("id")), "dt": dt, "status": "pending",
+                         "name": order.get("offer_title") or "Товар",
+                         "amount": order.get("full_amount") or order.get("amount"),
+                         "currency": order.get("currency")})
+    pend.sort(key=lambda p: p["dt"])
+    return {"counts": counts, "pending": pend, "failed": [], "total": total, "earliest": earliest,
+            "skipped": 0, "undated": 0, "cabinet": True}
+
+
 def format_report(start, end, res):
     limit = LIST_LIMIT
     while True:
@@ -566,9 +601,9 @@ def _format_report(start, end, res, list_limit):
 
     c = res["counts"]
     parts = []
-    for key, name in (("delivered", "доставлено"), ("confirmed", "подтверждено"),
+    for key, name in (("auto", "авто"), ("delivered", "доставлено"), ("confirmed", "подтверждено"),
                       ("completed", "выполнено"), ("refunded", "возвратов"),
-                      ("cancelled", "отменено"), ("unpaid", "не оплачено")):
+                      ("cancelled", "отменено"), ("unpaid", "не оплачено"), ("other", "другие")):
         if c.get(key):
             parts.append(f"{name} {c[key]}")
     lines.append("")
@@ -579,6 +614,11 @@ def _format_report(start, end, res, list_limit):
     if res["skipped"]:
         lines.append(f"ℹ️ Слишком много заказов: самые старые {res['skipped']} не проверены, выберите период короче.")
     earliest = res["earliest"]
+    if res.get("cabinet"):
+        if earliest and start is not None and earliest.date() > start:
+            lines.append(f"ℹ️ Кабинет отдал заказы только с {earliest.strftime('%d.%m.%Y')}.")
+        lines.append("<i>Статусы — из кабинета GGSel, как в колонке «Доставка».</i>")
+        return "\n".join(lines)
     if earliest and (start is None or earliest.date() > start):
         lines.append(f"ℹ️ Бот знает заказы с {earliest.strftime('%d.%m.%Y')}, более ранние не учтены.")
     if _backfill_left:
@@ -599,6 +639,7 @@ def _run_count(chat_id, message_id, start, end, preset=None):
         message_id = msg and msg.get("message_id")
 
     def work():
+        import ggsel_cabinet
         try:
             last = [0.0]
 
@@ -607,7 +648,21 @@ def _run_count(chat_id, message_id, start, end, preset=None):
                     last[0] = time.time()
                     _edit(chat_id, message_id, f"{text}\nПроверяю заказы в GGSel: {done} из {total}")
 
-            res = count_pending(start, end, progress)
+            def progress_cab(page, seen):
+                if message_id and time.time() - last[0] > 3:
+                    last[0] = time.time()
+                    _edit(chat_id, message_id, f"{text}\nЗагружаю заказы из кабинета: {seen}")
+
+            if ggsel_cabinet.configured():
+                res = count_pending_cabinet(start, end, progress_cab)
+            else:
+                # без кабинета API GGSel не видит статус «Доставка» — честно говорим об этом
+                msg_text = ("❗ Чтобы считать «Ожидает» как в кабинете, нужен доступ к кабинету: "
+                            "добавьте в Railway переменную GGSEL_CABINET_COOKIES (cookie запроса orders "
+                            "из DevTools кабинета). Обычный API GGSel статус доставки не отдаёт.")
+                if not (message_id and _edit(chat_id, message_id, msg_text)):
+                    _send(chat_id, msg_text)
+                return
             report = format_report(start, end, res)
             markup = _report_markup(start, end, preset) if (preset or start) else _report_markup(start, end, "all")
             if not (message_id and _edit(chat_id, message_id, report, markup)):
@@ -642,6 +697,18 @@ def _order_text(inv, raw_mode=False):
         return f"❗ Заказ {html.escape(inv)}: GGSel не отдал подробности (проверьте номер)."
     if raw_mode:
         return _order_raw_text(inv, info)
+    cab_line = None
+    try:
+        import ggsel_cabinet
+        if ggsel_cabinet.configured():
+            order = ggsel_cabinet.find_order(inv)
+            if order:
+                ds = str(order.get("delivery_status") or "")
+                cab_line = f"Доставка (кабинет): <b>{html.escape(ggsel_cabinet.DELIVERY_NAMES.get(ds, ds or '—'))}</b>"
+            else:
+                cab_line = "Доставка (кабинет): заказ не найден поиском"
+    except Exception as e:
+        cab_line = f"Доставка (кабинет): не получено — {html.escape(_hide(e)[:120])}"
     raw = _raw_status(info)
     rec = _load_log().get(inv) or {}
     u = raw["u"]
@@ -653,7 +720,7 @@ def _order_text(inv, raw_mode=False):
     lines = [
         f"📦 <b>Заказ {html.escape(inv)}</b>",
         f"Товар: {html.escape(str(name))}",
-        f"Статус доставки: <b>{STATUS_NAMES.get(classify(raw), classify(raw))}</b>",
+        cab_line or f"Статус доставки: <b>{STATUS_NAMES.get(classify(raw), classify(raw))}</b>",
         f"Счёт: {html.escape(str(INVOICE_STATES.get(state, state)))}",
         f"Дата: {html.escape(str(rec.get('d') or info.get('date_pay') or info.get('purchase_date') or '—'))}",
     ]

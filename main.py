@@ -20,6 +20,10 @@ Telegram Stars напрямую через Fragment (см. fragment_stars.py):
     TON_SEED, TON_WALLET_ADDRESS, FRAGMENT_COOKIES, TONCENTER_API_KEY
     FRAGMENT_DRY_RUN - 0 = Fragment основной, EpinBy запасной (по умолчанию), 1 = тест
 
+Кабинет GGSel (см. ggsel_cabinet.py) — для /pending, статус «Доставка»:
+    GGSEL_CABINET_COOKIES - cookie запроса orders из DevTools кабинета
+    GGSEL_CABINET_AUTH    - authorization того же запроса, если есть (необязательно)
+
 Команды в Telegram (см. pending.py):
     /pending         - заказы в статусе доставки «ожидает» за выбранный период
     /order <номер>   - статус одного заказа
@@ -37,6 +41,7 @@ import time
 import requests
 
 import autodelivery
+import ggsel_cabinet
 import pending
 
 print = functools.partial(print, flush=True)  # чтобы логи появлялись сразу
@@ -64,7 +69,7 @@ def hide(text):
     """Убирает токен и ключ из текста ошибок."""
     text = str(text)
     for secret in (TG_TOKEN, API_KEY, autodelivery.EPINBY_KEY, autodelivery.g2bulk.KEY,
-                   *autodelivery.fragment_stars.secrets()):
+                   *autodelivery.fragment_stars.secrets(), *ggsel_cabinet.secrets()):
         if secret:
             text = text.replace(secret, "***")
     return text

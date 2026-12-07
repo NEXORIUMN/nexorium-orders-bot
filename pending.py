@@ -51,6 +51,7 @@ MONTHS = ["Январь", "Февраль", "Март", "Апрель", "Май"
           "Сентябрь", "Октябрь", "Ноябрь", "Декабрь"]
 COMMANDS_PENDING = ("pending", "ozhidaet", "ожидает", "ожидают", "wait")
 COMMANDS_ORDER = ("order", "заказ")
+COMMANDS_FRAGMENT = ("fragment", "фрагмент")
 
 _h = {}                    # функции из main.py
 _file_lock = threading.Lock()
@@ -659,8 +660,53 @@ HELP = (
     "/pending 05.12 — за один день\n"
     "/pending 01.12-05.12 — за период\n"
     "/pending 7 — за последние 7 дней\n"
-    "/order 12345678 — статус одного заказа"
+    "/order 12345678 — статус одного заказа\n"
+    "/fragment — проверить Fragment: кошелёк, баланс, вход\n"
+    "/fragment @username 50 — тест покупки звёзд без оплаты (счёт создаётся, но не оплачивается)"
 )
+
+
+def _fragment_command(chat_id, args, reply_to):
+    """Проверка Fragment из группы. Ничего не оплачивает."""
+    import autodelivery
+    import fragment_stars
+
+    def send(text):
+        _send(chat_id, html.escape(text), reply_to=reply_to)
+
+    if not fragment_stars.configured():
+        send("⭐ Fragment не подключён — не хватает: " + ", ".join(fragment_stars.missing()))
+        return
+    parts = args.split()
+    if not parts:
+        send("⏳ Проверяю Fragment…")
+        send(fragment_stars.startup_report(autodelivery.DRY_RUN) or "Fragment не настроен")
+        return
+    username = autodelivery.parse_username(parts[0])
+    amount = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 50
+    if not username or not 50 <= amount <= 1_000_000:
+        send("Пример: /fragment @username 50 (от 50 звёзд)")
+        return
+    send(f"⏳ Тест без оплаты: {amount} ⭐ → {username}…")
+    q = fragment_stars.quote(username, amount)
+    if not q.get("ok"):
+        send(f"❌ Тест Fragment не прошёл: {q.get('error')}")
+        return
+    cost = q.get("to_pay") or q.get("gram")
+    lines = [f"✅ Тест Fragment прошёл: {amount} ⭐ → {username}",
+             "Получатель найден, счёт на Fragment создан (не оплачен, истечёт сам).",
+             f"К оплате: {cost:.4f} GRAM" if cost is not None else "К оплате: ?"]
+    if q.get("usd") is not None:
+        lines[-1] += f" ≈ ${q['usd']}"
+    epin = autodelivery._epinby_stars_price(amount)
+    if epin is not None:
+        lines.append(f"EpinBy за то же: ${epin}")
+    lines.append(f"Баланс кошелька: {q.get('gram_balance', 0):.2f} GRAM")
+    if q.get("short"):
+        lines.append(f"⚠️ Не хватит денег: {q['short']}")
+    mode = autodelivery.DRY_RUN or fragment_stars.DRY_RUN
+    lines.append("Режим: 🧪 тест (FRAGMENT_DRY_RUN=1)" if mode else "Режим: 🟢 боевой")
+    send("\n".join(lines))
 
 
 def _handle_message(msg):
@@ -675,7 +721,8 @@ def _handle_message(msg):
         return
     cmd = cmd.lower()
     chat, user = msg.get("chat") or {}, msg.get("from")
-    known = cmd in COMMANDS_PENDING or cmd in COMMANDS_ORDER or cmd in ("start", "help")
+    known = (cmd in COMMANDS_PENDING or cmd in COMMANDS_ORDER or cmd in COMMANDS_FRAGMENT
+             or cmd in ("start", "help"))
     if not known:
         return
     if not _allowed(chat, user):
@@ -692,6 +739,14 @@ def _handle_message(msg):
             _send(chat_id, "Напишите номер заказа: /order 12345678", reply_to=msg.get("message_id"))
             return
         _send(chat_id, _order_text(inv), reply_to=msg.get("message_id"))
+        return
+    if cmd in COMMANDS_FRAGMENT:
+        def work():
+            try:
+                _fragment_command(chat_id, args, msg.get("message_id"))
+            except Exception as e:
+                _send(chat_id, html.escape(f"❌ /fragment: ошибка {_hide(e)[:200]}"))
+        threading.Thread(target=work, daemon=True).start()
         return
     try:
         period = parse_period(args)
@@ -768,7 +823,8 @@ def _poll_loop():
         print("Команды:", _hide(e)[:200])
     try:
         cmds = [{"command": "pending", "description": "Заказы в статусе «ожидает» за период"},
-                {"command": "order", "description": "Статус заказа по номеру"}]
+                {"command": "order", "description": "Статус заказа по номеру"},
+                {"command": "fragment", "description": "Проверка Fragment (звёзды), без оплаты"}]
         tg("setMyCommands", commands=cmds)
     except Exception as e:
         print("Команды:", _hide(e)[:200])

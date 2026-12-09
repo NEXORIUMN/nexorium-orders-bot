@@ -41,6 +41,7 @@ import time
 import requests
 
 import autodelivery
+import review_promo
 import ggsel_cabinet
 import pending
 
@@ -172,6 +173,7 @@ def money(value, currency):
 
 def send_chat(invoice_id, text):
     """Сообщение покупателю в чат заказа GGSel."""
+    text = review_promo.fill(text)   # строка про промокод за отзыв: «придёт сам» или «напишите менеджеру»
     r = requests.post(
         f"{API_BASE}/debates/v2",
         params={"token": get_token(), "id_i": invoice_id},
@@ -355,6 +357,11 @@ def main():
 
     autodelivery.setup(notify=notify, send_chat=send_chat, hide=hide, product_data=get_product_data,
                        read_chat=read_chat, read_chat_error=read_chat_error)
+    try:
+        review_promo.setup(notify=notify, send_chat=send_chat,
+                           config=(autodelivery._config or {}).get("review_promo"))
+    except Exception as e:
+        print("Промокоды за отзывы: не запустились", hide(e)[:200])
 
     seen = load_seen()
     if seen is None:

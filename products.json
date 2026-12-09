@@ -5,6 +5,15 @@
     "68469529",
     "68464279"
   ],
+  "review_promo": {
+    "_comment": "Промокод за отзыв 5⭐ с текстом: бот создаёт в кабинете GGSel новый промокод и отправляет покупателю в чат заказа. Нужен GGSEL_CABINET_COOKIES.",
+    "enabled": true,
+    "discount_percent": 3,
+    "activation_limit": 1,
+    "min_score": 5,
+    "min_text": 2,
+    "check_every": 180
+  },
   "uc_packs": {
     "_comment": "Пакеты PUBG UC в EpinBy. ids - товары по порядку: основной, затем запасные. price - для выбора самой дешёвой комбинации.",
     "60": {

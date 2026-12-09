@@ -66,9 +66,12 @@ def _hide(text):
     return text
 
 
-def _get(path, params):
-    headers = {"accept": "application/json, text/plain, */*",
-               "referer": "https://seller.ggsel.com/orders"}
+def _request(method, path, params=None, body=None, referer="https://seller.ggsel.com/orders"):
+    headers = {"accept": "application/json, text/plain, */*", "referer": referer}
+    if method != "GET":
+        headers["origin"] = "https://seller.ggsel.com"
+    if body is not None:
+        headers["content-type"] = "application/json"
     if COOKIES:
         headers["cookie"] = _cookie_header(COOKIES)
     if AUTH:
@@ -77,22 +80,28 @@ def _get(path, params):
     try:
         try:
             from curl_cffi import requests as creq   # притворяется Chrome (как браузер кабинета)
-            r = creq.get(url, params=params, headers=headers, impersonate="chrome", timeout=30)
+            r = creq.request(method, url, params=params, json=body, headers=headers, impersonate="chrome",
+                             timeout=30)
         except ImportError:
             import requests
-            r = requests.get(url, params=params, headers={**headers, "user-agent": UA}, timeout=30)
+            r = requests.request(method, url, params=params, json=body, headers={**headers, "user-agent": UA},
+                                 timeout=30)
     except Exception as e:
         raise CabinetError(_hide(f"кабинет GGSel не ответил: {e}")[:200])
     if r.status_code in (401, 403, 419):
         raise CabinetAuthError("кабинет GGSel не пустил — куки устарели, скопируйте GGSEL_CABINET_COOKIES заново")
-    if r.status_code != 200:
-        raise CabinetError(f"кабинет GGSel ответил кодом {r.status_code}")
+    if r.status_code not in (200, 201):
+        raise CabinetError(_hide(f"кабинет GGSel ответил кодом {r.status_code}: {r.text[:200]}"))
     try:
         return r.json()
     except Exception:
         # вместо данных пришла страница входа — сессия кончилась
         raise CabinetAuthError("кабинет GGSel вернул страницу вместо данных — куки устарели, "
                                "скопируйте GGSEL_CABINET_COOKIES заново")
+
+
+def _get(path, params):
+    return _request("GET", path, params)
 
 
 def orders_page(page, limit=PAGE_LIMIT, q=""):
@@ -161,3 +170,51 @@ def check():
     except CabinetError as e:
         return False, str(e)
     return True, f"доступ есть (последний заказ {items[0].get('number') if items else '—'})"
+
+
+# ---------------------------------------------------------------- отзывы и промокоды
+
+PROMO_REFERER = "https://seller.ggsel.com/promo-codes/create"
+
+
+def reviewed_orders(score=5, limit=100):
+    """Заказы с оценкой score (как фильтр «5 ★» в кабинете), от новых к старым."""
+    data = _get("/orders", {"filter[review_score]": score, "q": "", "limit": limit, "page": 1})
+    items = data.get("data") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        raise CabinetError("кабинет вернул неожиданный ответ на список заказов с отзывами")
+    return items
+
+
+def order_detail(number):
+    """Карточка заказа: review_score, review_text, chat_id и т.д."""
+    data = _get(f"/orders/{number}", None)
+    item = data.get("data") if isinstance(data, dict) else None
+    if not isinstance(item, dict):
+        raise CabinetError(f"кабинет вернул неожиданный ответ по заказу {number}")
+    return item
+
+
+def promo_prepare(discount_percent, activation_limit, starts_at):
+    """Шаг 1: черновик промокода с нашими настройками (ещё не активен). -> {"id", "code"}."""
+    draft = (_request("GET", "/promo_codes/draft", referer=PROMO_REFERER) or {}).get("data") or {}
+    pid, code = draft.get("id"), draft.get("code")
+    if not pid:
+        raise CabinetError("кабинет не выдал черновик промокода")
+    if not code:
+        code = (_request("GET", "/promo_codes/generate_code", referer=PROMO_REFERER) or {}).get("code")
+    if not code:
+        raise CabinetError("кабинет не сгенерировал код промокода")
+    body = {"promo_code": {"code": code, "discount_percent": str(discount_percent), "starts_at": starts_at,
+                           "ends_at": None, "activation_limit": activation_limit, "applies_to_all_offers": True}}
+    saved = (_request("PUT", f"/promo_codes/{pid}", body=body, referer=PROMO_REFERER) or {}).get("data") or {}
+    return {"id": pid, "code": saved.get("code") or code}
+
+
+def promo_activate(pid):
+    """Шаг 2: опубликовать промокод. -> данные промокода (status.slug == "active")."""
+    data = (_request("PATCH", f"/promo_codes/{pid}/activate", referer=PROMO_REFERER) or {}).get("data") or {}
+    slug = (data.get("status") or {}).get("slug")
+    if slug != "active":
+        raise CabinetError(f"промокод {pid} не активировался (статус {slug or '?'})")
+    return data

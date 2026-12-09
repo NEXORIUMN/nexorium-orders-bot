@@ -67,6 +67,7 @@ COMMANDS_STOCK = ("stock", "запас")
 COMMANDS_STOCKADD = ("stockadd", "взапас")
 COMMANDS_STOCKDEL = ("stockdel",)
 COMMANDS_TOSTOCK = ("tostock",)
+COMMANDS_PROMO = ("promo", "промо")
 
 
 def _chat_text(inv):
@@ -824,7 +825,9 @@ HELP = (
     "/stock — запас кодов: купленные, но не отправленные (новые заказы берут код отсюда)\n"
     "/tostock 12345678 — переложить в запас коды заказа, которые покупателю не ушли\n"
     "/stockadd psn 2000 XXXX-XXXX-XXXX — добавить код в запас вручную (группа psn или appstore, номинал, код)\n"
-    "/stockdel ABCD — убрать код из запаса (код или последние 4 символа)"
+    "/stockdel ABCD — убрать код из запаса (код или последние 4 символа)\n"
+    "/promo — промокоды за отзывы 5⭐: как работают и последние выданные\n"
+    "/promo 12345678 — создать промокод и отправить покупателю этого заказа вручную"
 )
 
 
@@ -922,7 +925,7 @@ def _handle_message(msg):
              or cmd in COMMANDS_STARS or cmd in COMMANDS_EPIN or cmd in COMMANDS_PRODUCT
              or cmd in COMMANDS_CODE or cmd in COMMANDS_CHAT or cmd in COMMANDS_PUP or cmd in COMMANDS_FNCHECK
              or cmd in COMMANDS_EPORDER or cmd in COMMANDS_STOCK or cmd in COMMANDS_STOCKADD
-             or cmd in COMMANDS_STOCKDEL or cmd in COMMANDS_TOSTOCK
+             or cmd in COMMANDS_STOCKDEL or cmd in COMMANDS_TOSTOCK or cmd in COMMANDS_PROMO
              or cmd in ("start", "help"))
     if not known:
         return
@@ -961,6 +964,17 @@ def _handle_message(msg):
                 text = f"❌ /epinorder: ошибка {_hide(e)[:200]}"
             _send(chat_id, html.escape(text)[:4000], reply_to=msg.get("message_id"))
         threading.Thread(target=work_ep, daemon=True).start()
+        return
+    if cmd in COMMANDS_PROMO:
+        def work_promo():
+            import review_promo
+            try:
+                invs = re.findall(r"\d{5,}", args)[:5]
+                text = "\n".join(review_promo.force(inv) for inv in invs) if invs else review_promo.status()
+            except Exception as e:
+                text = f"❌ /promo: ошибка {_hide(e)[:200]}"
+            _send(chat_id, html.escape(text)[:4000], reply_to=msg.get("message_id"))
+        threading.Thread(target=work_promo, daemon=True).start()
         return
     if cmd in COMMANDS_STOCK or cmd in COMMANDS_STOCKADD or cmd in COMMANDS_STOCKDEL or cmd in COMMANDS_TOSTOCK:
         def work_stock():
@@ -1158,7 +1172,8 @@ def _poll_loop():
                 {"command": "epin", "description": "Поиск в каталоге EpinBy, без покупки"},
                 {"command": "product", "description": "Карточка GGSel: опции и проверка автовыдачи"},
                 {"command": "code", "description": "Выдать код, не дожидаясь «Готов» покупателя"},
-                {"command": "stock", "description": "Запас купленных, но не отправленных кодов"}]
+                {"command": "stock", "description": "Запас купленных, но не отправленных кодов"},
+                {"command": "promo", "description": "Промокоды за отзывы 5⭐"}]
         tg("setMyCommands", commands=cmds)
     except Exception as e:
         print("Команды:", _hide(e)[:200])

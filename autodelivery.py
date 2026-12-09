@@ -43,6 +43,11 @@ FRAGMENT_COOKIES, TONCENTER_API_KEY. Пока они не заданы, звёз
     Команда /stars <номер заказа> — повторно выдать звёзды по заказу через Fragment, если
     автовыдача не прошла (EpinBy отменил заказ и т.п.). Двойную оплату не допускает.
     Карточке звёзд в products.json можно поставить "fragment": false — тогда она только через EpinBy.
+
+Коды EpinBy (kind "epinby_voucher", например PSN Турция): бот берёт номинал из опций заказа
+(«500 TL»), покупает код (или несколько, если сумму нужно сложить из номиналов) и отправляет
+его покупателю в чат GGSel с инструкцией. Если код не пришёл через API — в группу, выдать вручную.
+    VOUCHER_DRY_RUN - "1" (по умолчанию): тест — в группу пишется, что было бы куплено. "0": боевой.
 """
 
 import functools
@@ -201,6 +206,12 @@ def setup(notify, send_chat, hide):
         report = _uc_fallback_report()
     except Exception as e:
         report = f"⚠️ Запасной G2Bulk для UC: проверка не удалась ({_hide(e)[:120]})"
+    if report:
+        text += "\n\n" + report
+    try:
+        report = _voucher_startup_report()
+    except Exception as e:
+        report = f"⚠️ Коды EpinBy: проверка не удалась ({_hide(e)[:120]})"
     if report:
         text += "\n\n" + report
     try:
@@ -436,6 +447,8 @@ def _deliver_safe(invoice_id, product, info, resume=None):
             _deliver_g2bulk(invoice_id, product, info, resume)
         elif product.get("kind") == "epinby_mix":
             _deliver_mix(invoice_id, product, info, resume)
+        elif product.get("kind") == "epinby_voucher":
+            _deliver_voucher(invoice_id, product, info, resume)
         else:
             _deliver(invoice_id, product, info, resume)
     except Exception as e:
@@ -1842,6 +1855,277 @@ def _deliver_single(invoice_id, product, info, resume=None):
     _send_error_chat(invoice_id, MSG_MANUAL)
     _notify(f"❗ Заказ {invoice_id}: {title} → {who} не выдано.\nПричина: {_ep_human(err, definitive)}\n"
             f"Доделайте вручную." + _balance_line())
+
+
+# ---------------------------------------------------------------- коды (ваучеры) EpinBy: PSN Турция и т.п.
+
+MSG_VOUCHER = (
+    "Здравствуйте! Ваш заказ готов.\n\n"
+    "{title}:\n{codes}\n\n"
+    "{howto}\n\n"
+    "Спасибо за покупку! Если всё прошло отлично — будем благодарны за ⭐ отзыв. "
+    "За отзыв — промокод на следующую покупку: напишите менеджеру в чат \"ХОЧУ ПРОМО\"."
+)
+VOUCHER_HOWTO = ("Как активировать: PlayStation Store → иконка профиля / «…» → «Активировать код», "
+                 "введите код. Код работает только на аккаунте PSN региона Турция.")
+_TL_RE = re.compile(r"(\d[\d\s.,]*)\s*(?:tl|try|лир|₺|турецк)", re.I)
+
+
+def _voucher_amount(product, info):
+    """Сколько лир (или единиц) нужно выдать. -> (сумма, откуда) или (None, причина)."""
+    options = _options(info or {})
+    texts = []
+    if product.get("amount_option"):
+        val = _find_option(options, product["amount_option"])
+        if val:
+            texts.append(val)
+    texts += [v for _n, v in options]
+    texts += [str((info or {}).get("_product_name") or "")]
+    for text in texts:
+        m = _TL_RE.search(str(text))
+        if m:
+            digits = re.sub(r"[^\d]", "", m.group(1).split(",")[0].split(".")[0])
+            if digits:
+                n = int(digits)
+                try:
+                    cnt = int(float((info or {}).get("cnt_goods") or 1))
+                except (TypeError, ValueError):
+                    cnt = 1
+                if 1 < cnt <= 10 and str(text) != str((info or {}).get("_product_name")):
+                    n *= cnt   # несколько штук одного номинала
+                return n, f"«{str(text)[:60]}»"
+    try:
+        cnt = int(float((info or {}).get("cnt_goods") or 0))
+    except (TypeError, ValueError):
+        cnt = 0
+    if cnt >= int(product.get("min_amount", 50)):
+        return cnt, "количество в заказе"
+    return None, f"не нашёл номинал в опциях: {options}"
+
+
+def _voucher_catalog(product):
+    """Коды EpinBy для товара: {номинал: [товары по возрастанию цены]} (только в наличии)."""
+    words = [w.lower() for w in product.get("voucher_match", [])]
+    exclude = re.compile(product["voucher_exclude"], re.I) if product.get("voucher_exclude") else None
+    rx = re.compile(product.get("voucher_regex") or r"(\d[\d\s]*)\s*(?:tl|try|₺)", re.I)
+    by_value = {}
+    for it in _ep_vouchers():
+        text = f"{it.get('category') or ''} {it.get('game') or ''} {it.get('name') or ''}"
+        low = text.lower()
+        if not all(any(v in low for v in w.split("|")) for w in words):
+            continue
+        if exclude and exclude.search(text):
+            continue
+        if str(it.get("stock_status") or "in_stock").lower() in ("out_of_stock", "disabled"):
+            continue
+        if it.get("stock_count") is not None and str(it.get("stock_count")).isdigit() and int(it["stock_count"]) <= 0:
+            continue
+        m = rx.search(str(it.get("name") or ""))
+        if not m:
+            continue
+        value = int(re.sub(r"\D", "", m.group(1)))
+        by_value.setdefault(value, []).append(it)
+    for value in by_value:
+        by_value[value].sort(key=lambda it: float(it.get("price") or 1e9))
+    return by_value
+
+
+def _voucher_plan(total, by_value, max_codes):
+    """Самая дешёвая раскладка суммы на номиналы. -> список номиналов или None."""
+    values = sorted(by_value)
+    if not values or total <= 0:
+        return None
+    if total in by_value:
+        return [total]
+    best = {0: (0.0, [])}
+    for _ in range(max_codes):
+        nxt = dict(best)
+        for s, (cost, combo) in best.items():
+            for v in values:
+                t = s + v
+                if t > total:
+                    continue
+                c = cost + float(by_value[v][0].get("price") or 1e9)
+                if t not in nxt or c < nxt[t][0]:
+                    nxt[t] = (c, combo + [v])
+        best = nxt
+    return sorted(best[total][1], reverse=True) if total in best else None
+
+
+def _voucher_codes(data):
+    """Коды из ответа EpinBy по заказу (поля delivery / codes / vouchers / pins …)."""
+    keys = {"delivery", "codes", "code", "vouchers", "voucher", "voucher_codes", "pins", "pin",
+            "serials", "serial", "keys", "key", "items", "cards", "card", "value", "secret"}
+    found = []
+
+    def take(value, inside):
+        if isinstance(value, str):
+            v = value.strip()
+            if inside and 6 <= len(v) <= 120 and re.search(r"[A-Za-z0-9]", v) and v.upper() not in EP_DONE | EP_FAILED:
+                found.append(v)
+        elif isinstance(value, list):
+            for x in value:
+                take(x, inside)
+        elif isinstance(value, dict):
+            for k, x in value.items():
+                kl = str(k).lower()
+                if kl in ("status", "order_id", "id", "product", "product_id", "name", "player", "created_at",
+                          "updated_at", "price", "currency", "callback_url", "message"):
+                    continue
+                take(x, inside or kl in keys)
+
+    take(data, False)
+    seen, out = set(), []
+    for code in found:
+        if code not in seen:
+            seen.add(code)
+            out.append(code)
+    return out
+
+
+def _mask(code):
+    return f"…{code[-4:]}" if len(code) > 4 else "…"
+
+
+def _deliver_voucher(invoice_id, product, info, resume=None):
+    title = product.get("title", "Код")
+    dry = _mix_dry(product)
+    max_codes = int(product.get("max_codes", 5))
+    if resume:
+        plan, total = resume.get("plan") or [], resume.get("amount")
+        paid_usd, paid_kind = resume.get("paid_usd"), resume.get("paid_kind")
+    else:
+        total, src = _voucher_amount(product, info)
+        if not total:
+            _set_status(invoice_id, status="manual", error="не разобран номинал")
+            _notify(f"❗ Автовыдача, заказ {invoice_id} ({title}): {src}. Выдайте вручную.")
+            return
+        paid_usd, paid_kind = _steam_paid_usd(info)
+        plan = None
+    try:
+        by_value = _voucher_catalog(product)
+    except Exception as e:
+        _set_status(invoice_id, status="manual", error="каталог EpinBy не получен")
+        _notify(f"❗ Заказ {invoice_id}: {title} — каталог кодов EpinBy не получен ({_hide(e)[:150]}). "
+                f"Выдайте вручную." + _balance_line())
+        return
+    if not plan:
+        plan = _voucher_plan(total, by_value, max_codes)
+        if not plan:
+            have = ", ".join(str(v) for v in sorted(by_value)) or "нет"
+            _set_status(invoice_id, status="manual", error=f"нет номинала {total}")
+            _notify(f"❗ Заказ {invoice_id}: {title} {total} — нет подходящих кодов в EpinBy "
+                    f"(в наличии номиналы: {have}). Выдайте вручную." + _balance_line())
+            return
+        _set_status(invoice_id, status="new", amount=total, plan=plan, paid_usd=paid_usd, paid_kind=paid_kind)
+    missing = [v for v in plan if v not in by_value]
+    if missing:
+        _set_status(invoice_id, status="manual", error=f"нет номинала {missing}")
+        _notify(f"❗ Заказ {invoice_id}: {title} — коды {missing} закончились в EpinBy. Выдайте вручную.")
+        return
+    picks = [by_value[v][0] for v in plan]
+    cost = sum(float(it.get("price") or 0) for it in picks)
+    listing = " + ".join(f"«{it.get('name')}» ${float(it.get('price') or 0):.2f}" for it in picks)
+
+    if paid_usd and cost > paid_usd * float(product.get("max_cost_share", 1.0)):
+        _set_status(invoice_id, status="manual", error="себестоимость выше оплаты")
+        _notify(f"❗ Заказ {invoice_id}: {title} {total} — коды стоят ${cost:.2f} в EpinBy, а наша {paid_kind} "
+                f"≈ ${paid_usd:.2f}. Не покупаю (был бы минус), выдайте вручную.")
+        return
+    margin = f"\nНаша {paid_kind} ≈ ${paid_usd:.2f}, прибыль ≈ ${paid_usd - cost:.2f}" if paid_usd else ""
+
+    if dry:
+        _set_status(invoice_id, status="dry_run")
+        _notify(f"🧪 Тест. Заказ {invoice_id}: {title} {total}.\nКупил бы в EpinBy: {listing} = ${cost:.2f}"
+                f"{margin}\nКод отправил бы покупателю в чат. Ничего не куплено (тестовый режим)." + _balance_line())
+        return
+
+    _set_status(invoice_id, status="in_progress")
+    codes, done_orders = [], []
+    for idx, (value, item) in enumerate(zip(plan, picks)):
+        pid = int(item["id"])
+        key = f"ggsel-{invoice_id}-v{idx}-{value}"   # тот же ключ после перезапуска — тот же заказ, без дубля
+        order = None
+        for attempt in range(NET_RETRIES):
+            try:
+                order = epinby_post("/order", {"product_id": pid, "qty": 1}, idem_key=key)
+                break
+            except EpinbyError as e:
+                if e.code == "INSUFFICIENT_FUNDS":
+                    _notify("💸 На балансе EpinBy не хватает денег! Пополните баланс.")
+                err = f"{e.code} {e.message}"
+                break
+            except Exception as e:
+                err = f"сеть: {_hide(e)[:150]}"
+                time.sleep(min(5 * 2 ** attempt, 120))
+        if order is None:
+            _set_status(invoice_id, status="manual", error=err[:300])
+            got = f"\nУже получены коды: {', '.join(codes)}" if codes else ""
+            _notify(f"❗ Заказ {invoice_id}: {title} {total} — EpinBy не принял заказ кода {value}: {err}."
+                    f"{got}\nДоделайте вручную." + _balance_line())
+            return
+        order_id = order.get("order_id")
+        last = {"data": order}
+
+        def status_now(oid=order_id):
+            data = epinby_get(f"/order/{oid}") or {}
+            last["data"] = data
+            return data.get("status")
+
+        status = _poll(status_now, EP_DONE | EP_FAILED, label=f"Заказ {invoice_id}")
+        if status not in EP_DONE:
+            _set_status(invoice_id, status="manual", error=f"EpinBy #{order_id}: {status}")
+            got = f"\nУже получены коды: {', '.join(codes)}" if codes else ""
+            _notify(f"❗ Заказ {invoice_id}: {title} {total} — EpinBy #{order_id} (код {value}): статус {status}."
+                    f"{got}\nПроверьте в EpinBy и доделайте вручную." + _balance_line())
+            return
+        got_codes = _voucher_codes(last["data"])
+        if not got_codes:
+            _set_status(invoice_id, status="manual", error=f"EpinBy #{order_id}: код не пришёл в API")
+            fields = ", ".join(sorted(map(str, (last["data"] or {}).keys())))[:300]
+            got = f"\nУже получены коды: {', '.join(codes)}" if codes else ""
+            _notify(f"❗ Заказ {invoice_id}: {title} {total} — EpinBy выполнил заказ #{order_id} (код {value}), "
+                    f"но сам код через API не пришёл. Возьмите его в кабинете EpinBy и отправьте покупателю.{got}\n"
+                    f"Поля ответа: {fields}")
+            return
+        codes += got_codes
+        done_orders.append(str(order_id))
+
+    text = MSG_VOUCHER.format(title=f"{title} {total} TL" if product.get("unit_tl", True) else f"{title} {total}",
+                              codes="\n".join(codes), howto=product.get("howto") or VOUCHER_HOWTO)
+    fn = _hooks.get("send_chat")
+    try:
+        if not fn:
+            raise RuntimeError("отправка в чат не настроена")
+        fn(invoice_id, text)
+    except Exception as e:
+        _set_status(invoice_id, status="manual", error="код куплен, но не отправлен в чат")
+        _notify(f"❗ Заказ {invoice_id}: {title} {total} — код куплен, но в чат GGSel не отправился "
+                f"({_hide(e)[:150]}). Отправьте покупателю вручную:\n" + "\n".join(codes))
+        return
+    _set_status(invoice_id, status="done")
+    _notify(f"✅ Заказ {invoice_id} выдан автоматически: {title} {total} — код отправлен покупателю в чат "
+            f"({', '.join(_mask(c) for c in codes)}).\nEpinBy: {listing}, заказ #{', #'.join(done_orders)}"
+            f"{margin}" + _balance_line())
+
+
+def _voucher_startup_report():
+    names = [v.get("title", k) for k, v in _config.get("ggsel_products", {}).items()
+             if not k.startswith("_") and v.get("kind") == "epinby_voucher"]
+    if not names:
+        return None
+    lines = []
+    for key, product in _config["ggsel_products"].items():
+        if key.startswith("_") or product.get("kind") != "epinby_voucher":
+            continue
+        mode = "🧪 тест" if _mix_dry(product) else "🟢 боевой"
+        try:
+            by_value = _voucher_catalog(product)
+            have = ", ".join(f"{v} (${float(its[0].get('price') or 0):.2f})" for v, its in sorted(by_value.items()))
+            lines.append(f"🎟 {product.get('title', key)}: {mode}; коды в EpinBy: {have or 'нет в наличии'}")
+        except Exception as e:
+            lines.append(f"🎟 {product.get('title', key)}: {mode}; каталог не получен ({_hide(e)[:80]})")
+    return "\n".join(lines)
 
 
 def _single_startup_report():

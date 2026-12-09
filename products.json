@@ -79,6 +79,25 @@
         "code"
       ],
       "use": "steam_topup"
+    },
+    {
+      "_comment": "Пополнение PSN Турция кодами EpinBy (kind epinby_voucher). Не PS Plus и не игры.",
+      "all": [
+        "psn|псн|playstation|плейстейшн|ps store|пс стор",
+        "турц|turkey"
+      ],
+      "none": [
+        "plus",
+        "плюс",
+        "essential",
+        "extra",
+        "deluxe",
+        "ea play",
+        "gta",
+        "покупка",
+        "подписк"
+      ],
+      "use": "psn_tr"
     }
   ],
   "ggsel_products": {
@@ -625,6 +644,22 @@
       "name_regex_alt": "(?<![\\d+])565\\s*(?:diamonds?|dm|алмаз)",
       "pack": "500+65",
       "item_option": "желаемый товар|товар"
+    },
+    "psn_tr": {
+      "_comment": "Пополнение PSN Турция кодами EpinBy. Номинал — из опций заказа («500 TL»), сумму можно сложить из нескольких кодов (до max_codes). Карточка находится по названию (title_rules); номер карточки можно добавить ключом с этими же настройками.",
+      "title": "PSN Турция",
+      "kind": "epinby_voucher",
+      "voucher_match": [
+        "psn|playstation",
+        "turkey|турц"
+      ],
+      "voucher_exclude": "plus|essential|extra|deluxe",
+      "voucher_regex": "(\\d[\\d\\s]*)\\s*(?:tl|try|₺)",
+      "amount_option": "номинал|сумма|лир|tl|try|пополн",
+      "dry_run_env": "VOUCHER_DRY_RUN",
+      "dry_run_default": "1",
+      "max_cost_share": 1.0,
+      "max_codes": 5
     }
   }
 }

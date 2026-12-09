@@ -1942,8 +1942,11 @@ def _voucher_catalog(product):
     return by_value
 
 
-def _voucher_plan(total, by_value, max_codes):
-    """Самая дешёвая раскладка суммы на номиналы. -> список номиналов или None."""
+VOUCHER_CODE_PENALTY = 0.5   # $ «штрафа» за каждый лишний код: меньше кодов покупателю, если экономия копеечная
+
+
+def _voucher_plan(total, by_value, max_codes, penalty=VOUCHER_CODE_PENALTY):
+    """Самая дешёвая раскладка суммы на номиналы (с учётом штрафа за число кодов). -> список номиналов или None."""
     values = sorted(by_value)
     if not values or total <= 0:
         return None
@@ -1957,7 +1960,7 @@ def _voucher_plan(total, by_value, max_codes):
                 t = s + v
                 if t > total:
                     continue
-                c = cost + float(by_value[v][0].get("price") or 1e9)
+                c = cost + float(by_value[v][0].get("price") or 1e9) + penalty
                 if t not in nxt or c < nxt[t][0]:
                     nxt[t] = (c, combo + [v])
         best = nxt

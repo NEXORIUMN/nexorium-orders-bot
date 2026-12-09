@@ -678,7 +678,7 @@
       "activation_check": "bypriceactivate",
       "activated_title": "Набор Fortnite Crew",
       "dry_run_env": "PUP_DRY_RUN",
-      "dry_run_default": "1",
+      "dry_run_default": "0",
       "max_cost_share": 1.0,
       "max_qty": 5
     },

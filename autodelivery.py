@@ -47,7 +47,8 @@ FRAGMENT_COOKIES, TONCENTER_API_KEY. Пока они не заданы, звёз
 Коды EpinBy (kind "epinby_voucher", например PSN Турция): бот берёт номинал из опций заказа
 («500 TL»), покупает код (или несколько, если сумму нужно сложить из номиналов) и отправляет
 его покупателю в чат GGSel с инструкцией. Если код не пришёл через API — в группу, выдать вручную.
-    PUP_DRY_RUN     - ключи PacketUP HUB (kind "packetup_code", Fortnite Crew): "1" (по умолчанию) — тест, "0" — боевой.
+    PUP_DRY_RUN     - ключи PacketUP HUB (kind "packetup_code", Fortnite Crew): по умолчанию как dry_run_default
+                      (сейчас "0", боевой); "1" — тест, ничего не покупается.
     VOUCHER_DRY_RUN - по умолчанию как dry_run_default в products.json (сейчас "0", боевой); "1": тест — в группу
                       пишется, что было бы куплено, ничего не покупается.
 """

@@ -2435,10 +2435,17 @@ def stock_line():
         free = [e for e in _stock_load()["items"] if not e.get("used_by")]
     if not free:
         return None
-    counts = {}
+    titles = {}
+    for k, p in (_config or {}).get("ggsel_products", {}).items():
+        if not k.startswith("_") and p.get("kind") == "epinby_voucher":
+            titles.setdefault(_stock_key(p), p.get("title", k))
+    groups = {}
     for e in free:
+        counts = groups.setdefault(titles.get(e.get("key"), e.get("key")), {})
         counts[int(e["value"])] = counts.get(int(e["value"]), 0) + 1
-    return "📦 В запасе кодов: " + ", ".join(f"{v}×{n}" if n > 1 else str(v) for v, n in sorted(counts.items()))
+    return "📦 В запасе кодов: " + "; ".join(
+        f"{name} — " + ", ".join(f"{v}×{n}" if n > 1 else str(v) for v, n in sorted(counts.items()))
+        for name, counts in sorted(groups.items()))
 
 
 def _ep_order_value(data, product):

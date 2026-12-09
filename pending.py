@@ -63,6 +63,10 @@ COMMANDS_CHAT = ("chat", "чат")
 COMMANDS_PUP = ("pup", "packetup")
 COMMANDS_FNCHECK = ("fncheck", "keycheck")
 COMMANDS_EPORDER = ("epinorder", "eporder")
+COMMANDS_STOCK = ("stock", "запас")
+COMMANDS_STOCKADD = ("stockadd", "взапас")
+COMMANDS_STOCKDEL = ("stockdel",)
+COMMANDS_TOSTOCK = ("tostock",)
 
 
 def _chat_text(inv):
@@ -816,8 +820,41 @@ HELP = (
     "/chat 12345678 — что бот видит в чате заказа и статус автовыдачи\n"
     "/pup fortnite crew — поиск в каталоге PacketUP HUB, без покупки\n"
     "/fncheck FNCREW-XXXX-XXXX-XXXX — статус ключа на bypriceactivate.pro (зачислен или нет)\n"
-    "/epinorder 145018 — заказ EpinBy: статус и что бот видит в поле с кодом"
+    "/epinorder 145018 — заказ EpinBy: статус и что бот видит в поле с кодом\n"
+    "/stock — запас кодов: купленные, но не отправленные (новые заказы берут код отсюда)\n"
+    "/tostock 12345678 — переложить в запас коды заказа, которые покупателю не ушли\n"
+    "/stockadd 2000 XXXX-XXXX-XXXX — добавить код в запас вручную (номинал и код)\n"
+    "/stockdel ABCD — убрать код из запаса (код или последние 4 символа)"
 )
+
+
+def _stock_command(cmd, args):
+    """/stock, /tostock, /stockadd, /stockdel — запас купленных, но не отправленных кодов."""
+    import autodelivery
+    if cmd in COMMANDS_STOCK:
+        return autodelivery.stock_summary()
+    if cmd in COMMANDS_STOCKDEL:
+        return autodelivery.stock_del(args.strip().split()[0] if args.strip() else "")
+    if cmd in COMMANDS_TOSTOCK:
+        invs = re.findall(r"\d{5,}", args)[:5]
+        if not invs:
+            return "Напишите номер заказа GGSel: /tostock 12345678"
+        return "\n\n".join(autodelivery.stock_from_order(inv)[1] for inv in invs)
+    # /stockadd [группа] <номинал> <код> [код ...]
+    parts = args.split()
+    keys = sorted({autodelivery._stock_key(p) for k, p in (autodelivery._config or {}).get("ggsel_products", {}).items()
+                   if not k.startswith("_") and p.get("kind") == "epinby_voucher"})
+    skey = keys[0] if len(keys) == 1 else None
+    if parts and not parts[0].isdigit():
+        skey = parts.pop(0)
+    if not skey or len(parts) < 2 or not parts[0].isdigit():
+        return ("Пример: /stockadd 2000 XXXX-XXXX-XXXX — номинал и код (можно несколько кодов одного номинала)"
+                + (f"\nГруппы кодов: {', '.join(keys)} — укажите первой: /stockadd {keys[0]} 2000 КОД" if len(keys) > 1 else ""))
+    value, out = int(parts[0]), []
+    for code in parts[1:]:
+        ok, text = autodelivery.stock_add(skey, value, code, src="вручную")
+        out.append(("✅ " if ok else "❌ ") + text)
+    return "📦 Запас кодов:\n" + "\n".join(out)
 
 
 def _fragment_command(chat_id, args, reply_to):
@@ -878,7 +915,8 @@ def _handle_message(msg):
     known = (cmd in COMMANDS_PENDING or cmd in COMMANDS_ORDER or cmd in COMMANDS_FRAGMENT
              or cmd in COMMANDS_STARS or cmd in COMMANDS_EPIN or cmd in COMMANDS_PRODUCT
              or cmd in COMMANDS_CODE or cmd in COMMANDS_CHAT or cmd in COMMANDS_PUP or cmd in COMMANDS_FNCHECK
-             or cmd in COMMANDS_EPORDER
+             or cmd in COMMANDS_EPORDER or cmd in COMMANDS_STOCK or cmd in COMMANDS_STOCKADD
+             or cmd in COMMANDS_STOCKDEL or cmd in COMMANDS_TOSTOCK
              or cmd in ("start", "help"))
     if not known:
         return
@@ -917,6 +955,16 @@ def _handle_message(msg):
                 text = f"❌ /epinorder: ошибка {_hide(e)[:200]}"
             _send(chat_id, html.escape(text)[:4000], reply_to=msg.get("message_id"))
         threading.Thread(target=work_ep, daemon=True).start()
+        return
+    if cmd in COMMANDS_STOCK or cmd in COMMANDS_STOCKADD or cmd in COMMANDS_STOCKDEL or cmd in COMMANDS_TOSTOCK:
+        def work_stock():
+            import autodelivery
+            try:
+                text = _stock_command(cmd, args)
+            except Exception as e:
+                text = f"❌ /{cmd}: ошибка {_hide(e)[:200]}"
+            _send(chat_id, html.escape(text)[:4000], reply_to=msg.get("message_id"))
+        threading.Thread(target=work_stock, daemon=True).start()
         return
     if cmd in COMMANDS_FNCHECK:
         key = args.strip().split()[0] if args.strip() else ""
@@ -1103,7 +1151,8 @@ def _poll_loop():
                 {"command": "stars", "description": "Выдать звёзды по заказу через Fragment (с оплатой)"},
                 {"command": "epin", "description": "Поиск в каталоге EpinBy, без покупки"},
                 {"command": "product", "description": "Карточка GGSel: опции и проверка автовыдачи"},
-                {"command": "code", "description": "Выдать код, не дожидаясь «Готов» покупателя"}]
+                {"command": "code", "description": "Выдать код, не дожидаясь «Готов» покупателя"},
+                {"command": "stock", "description": "Запас купленных, но не отправленных кодов"}]
         tg("setMyCommands", commands=cmds)
     except Exception as e:
         print("Команды:", _hide(e)[:200])

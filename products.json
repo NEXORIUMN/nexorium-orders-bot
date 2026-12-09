@@ -1,5 +1,10 @@
 {
   "_comment": "Какие товары GGSel выдаются автоматически. Ключ - ID товара на GGSel.",
+  "_stock_import_comment": "Разовый перенос в запас кодов, которые бот купил, но не отправил покупателю (заказы GGSel). Каждый заказ переносится один раз; новые заказы того же номинала берут код из запаса.",
+  "stock_import": [
+    "68469529",
+    "68464279"
+  ],
   "uc_packs": {
     "_comment": "Пакеты PUBG UC в EpinBy. ids - товары по порядку: основной, затем запасные. price - для выбора самой дешёвой комбинации.",
     "60": {
@@ -663,7 +668,8 @@
         "250": 2.0
       },
       "max_codes": 5,
-      "confirm_before_code": true
+      "confirm_before_code": true,
+      "stock_key": "psn_tr"
     },
     "105391677": {
       "_comment": "Набор Fortnite Crew — ключ из PacketUP HUB, покупателю сообщение с инструкцией (bypriceactivate.pro) и ключом в конце. pup_sku — точный товар (пусто: ищем по pup_match, нужен ровно один вид товара).",
@@ -700,7 +706,8 @@
         "250": 2.0
       },
       "max_codes": 5,
-      "confirm_before_code": true
+      "confirm_before_code": true,
+      "stock_key": "psn_tr"
     }
   }
 }

@@ -239,7 +239,15 @@ def setup(notify, send_chat, hide, product_data=None, read_chat=None, read_chat_
         text += "\n\n" + report
     notify(text)
     _resume_unfinished()
+    threading.Thread(target=_stock_import_safe, name="stock-import", daemon=True).start()
     threading.Thread(target=_buyer_watch_loop, name="buyer-watch", daemon=True).start()
+
+
+def _stock_import_safe():
+    try:
+        _stock_import_once()
+    except Exception as e:
+        print("Запас кодов: перенос не удался", _hide(e)[:200])
 
 
 def is_on():
@@ -2004,8 +2012,11 @@ def confirm_voucher(invoice_id, why="подтверждено вручную"):
     invoice_id = str(invoice_id)
     with _lock:
         rec0 = dict(_load_state().get(invoice_id) or {})
-    if rec0.get("status") in ("manual", "error") and rec0.get("buy_started") \
-            and "код не пришёл" in str(rec0.get("error") or ""):
+    err0 = str(rec0.get("error") or "")
+    if rec0.get("status") == "stocked":
+        return _stock_pull_back(invoice_id, rec0)
+    if rec0.get("status") in ("manual", "error") and (rec0.get("buy_started") or rec0.get("stock_codes")) \
+            and ("код не пришёл" in err0 or "не отправлен в чат" in err0):
         return _voucher_resend(invoice_id, rec0)
     with _lock:
         state = _load_state()
@@ -2029,44 +2040,45 @@ def confirm_voucher(invoice_id, why="подтверждено вручную"):
 
 
 def _voucher_resend(invoice_id, rec):
-    """Код уже куплен, но бот не узнал его в ответе: перечитать заказы EpinBy (без новой покупки) и отправить."""
+    """Код уже куплен, но не дошёл до покупателя: перечитать заказы EpinBy (без новой покупки) и отправить."""
     product = _config.get("ggsel_products", {}).get(rec.get("config_key") or rec.get("product_id", "")) or {}
+    held = [e["code"] for e in rec.get("stock_codes") or [] if e.get("code")]
+    got = {}
+    for g in rec.get("got") or []:
+        if g.get("code"):
+            got.setdefault(str(g.get("ep_order")), []).append(g["code"])
     ids = [str(x) for x in rec.get("ep_orders") or []] or re.findall(r"EpinBy #(\d+)", str(rec.get("error") or ""))
-    if not ids:
+    buy = rec["buy_plan"] if rec.get("buy_plan") is not None else (rec.get("plan") or [])
+    if not ids and buy:
         return f"Заказ {invoice_id}: не знаю номер заказа EpinBy — возьмите код в кабинете EpinBy."
-    codes, raws = [], []
+    codes, raws = list(held), []
     for oid in ids:
+        if oid in got:
+            codes += got[oid]
+            continue
         try:
             data = epinby_get(f"/order/{oid}") or {}
         except Exception as e:
             return f"EpinBy не ответил про заказ #{oid}: {_hide(e)[:150]}. Попробуйте позже."
         if str(data.get("status") or "").upper() not in EP_DONE:
             return f"У EpinBy заказ #{oid} в статусе {data.get('status')} — код не выдан."
-        got = _voucher_codes(data)
-        codes += got
-        if not got:
+        found = _voucher_codes(data)
+        codes += found
+        if not found:
             raws.append(f"#{oid}: {_voucher_raw(data)}")
-    need = len(rec.get("plan") or []) or len(ids)
+    need = len(held) + (len(buy) or len(ids))
     if raws or len(codes) < need:
-        return (f"Заказ {invoice_id}: код в ответе EpinBy всё ещё не распознан — отправьте вручную.\n"
-                + "\n".join(raws))
-    total = rec.get("amount")
-    block = _voucher_codes_block(codes)
-    if product.get("confirm_before_code"):
-        block += "\n\n" + VOUCHER_RECORDING_NOTE
-    text = MSG_VOUCHER.format(title=_voucher_title(product, total), codes=block,
-                              howto=product.get("howto") or VOUCHER_HOWTO)
-    fn = _hooks.get("send_chat")
+        return (f"Заказ {invoice_id}: код в ответе EpinBy всё ещё не распознан — отправьте вручную "
+                f"(или /tostock {invoice_id}, если покупателю код уже не нужен).\n" + "\n".join(raws))
     try:
-        if not fn:
-            raise RuntimeError("отправка в чат не настроена")
-        fn(invoice_id, text)
+        _send_voucher(invoice_id, product, rec.get("amount"), codes)
     except Exception as e:
         return f"Заказ {invoice_id}: код найден, но в чат не отправился ({_hide(e)[:120]}). Коды: " + ", ".join(codes)
     _set_status(invoice_id, status="done", error=None)
+    where = f"EpinBy #{', #'.join(ids)}" if ids else "запас"
     _notify(f"✅ Заказ {invoice_id}: код дослан покупателю ({', '.join(_mask(c) for c in codes)}), "
-            f"EpinBy #{', #'.join(ids)}, без новой покупки.")
-    return f"✅ Заказ {invoice_id}: код найден в заказе EpinBy и отправлен покупателю."
+            f"{where}, без новой покупки.")
+    return f"✅ Заказ {invoice_id}: код найден и отправлен покупателю (без новой покупки)."
 
 
 def _voucher_codes_block(codes):
@@ -2172,6 +2184,13 @@ def _voucher_plan(total, by_value, max_codes, penalty=VOUCHER_CODE_PENALTY):
     return sorted(best[total][1], reverse=True) if total in best else None
 
 
+def _looks_like_code(v):
+    """PSN и подобные: буквы/цифры с дефисами, без пробелов-фраз, дат, ссылок и почты."""
+    return bool(6 <= len(v) <= 80 and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9\-_ ]*[A-Za-z0-9]", v)
+                and (re.search(r"\d", v) or "-" in v) and v.count(" ") <= 3
+                and v.upper() not in EP_DONE | EP_FAILED)
+
+
 _CODE_IN_TEXT = re.compile(r"(?<![A-Za-z0-9-])[A-Za-z0-9]{3,6}(?:-[A-Za-z0-9]{3,6}){2,5}(?![A-Za-z0-9-])")
 
 
@@ -2188,18 +2207,12 @@ def _voucher_codes(data):
             "refunded_qty", "manual_redeem_required"}
     found = []
 
-    def looks_like_code(v):
-        # PSN и подобные: буквы/цифры с дефисами, без пробелов-фраз, дат, ссылок и почты
-        return (6 <= len(v) <= 80 and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9\-_ ]*[A-Za-z0-9]", v)
-                and (re.search(r"\d", v) or "-" in v) and v.count(" ") <= 3
-                and v.upper() not in EP_DONE | EP_FAILED)
-
     def take(value, inside):
         if isinstance(value, str):
             if not inside:
                 return
             v = value.strip().strip(".,;:!").strip()          # «B7T3-F8KK-NDLR .» -> «B7T3-F8KK-NDLR»
-            if looks_like_code(v):
+            if _looks_like_code(v):
                 found.append(v)
             else:
                 found.extend(_CODE_IN_TEXT.findall(value))   # код внутри текста: «Ваш код: XXXX-XXXX-XXXX»
@@ -2234,13 +2247,334 @@ def _mask(code):
     return f"…{code[-4:]}" if len(code) > 4 else "…"
 
 
+# ---------------------------------------------------------------- запас кодов
+# Коды, которые уже куплены, но не ушли покупателю (код не распознан, заказ отменён и т.п.).
+# Новый заказ на тот же номинал сначала берёт код из запаса и только остальное докупает в EpinBy.
+
+STOCK_FILE = os.path.join(STATE_DIR, "voucher_stock.json")
+STOCK_HISTORY = 300          # сколько записей о выданных из запаса кодах хранить
+
+
+def _stock_load():
+    try:
+        with open(STOCK_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            data.setdefault("items", [])
+            data.setdefault("imported", [])
+            return data
+    except Exception:
+        pass
+    return {"items": [], "imported": []}
+
+
+def _stock_save(data):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    free = [e for e in data["items"] if not e.get("used_by")]
+    used = sorted((e for e in data["items"] if e.get("used_by")), key=lambda e: float(e.get("used_at") or 0))
+    data["items"] = free + used[-STOCK_HISTORY:]
+    tmp = STOCK_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False)
+    os.replace(tmp, STOCK_FILE)
+
+
+def _stock_key(product):
+    return str(product.get("stock_key") or product.get("title") or "codes")
+
+
+def _stock_free(data, skey, invoice_id=None):
+    """Свободные коды запаса (плюс уже взятые этим заказом — на случай перезапуска)."""
+    return [e for e in data["items"] if e.get("key") == skey
+            and (not e.get("used_by") or (invoice_id and e.get("used_by") == str(invoice_id)))]
+
+
+def _plan_cost(plan, by_value):
+    return sum(float(by_value[v][0].get("price") or 1e9) if v in by_value else 1e9 for v in plan)
+
+
+def _stock_choice(skey, invoice_id, total, by_value, max_codes, base_plan):
+    """Что взять из запаса и что докупить, чтобы вышло дешевле. -> (коды из запаса, номиналы к покупке)."""
+    with _lock:
+        entries = _stock_free(_stock_load(), skey, invoice_id)
+    base = (_plan_cost(base_plan, by_value) + VOUCHER_CODE_PENALTY * len(base_plan)) if base_plan else 1e18
+    if not entries or not total:
+        return [], base_plan
+    sums = {0: []}       # сумма из запаса -> самый короткий набор кодов
+    for e in sorted(entries, key=lambda e: -int(e["value"])):
+        for s0, combo in list(sums.items()):
+            t = s0 + int(e["value"])
+            if t <= total and len(combo) < max_codes and (t not in sums or len(combo) + 1 < len(sums[t])):
+                sums[t] = combo + [e]
+    best = ([], base_plan, base)
+    for s0, combo in sums.items():
+        if not s0:
+            continue
+        rest = total - s0
+        buy = [] if rest == 0 else _voucher_plan(rest, by_value, max_codes - len(combo))
+        if buy is None:
+            continue
+        cost = _plan_cost(buy, by_value) + VOUCHER_CODE_PENALTY * (len(combo) + len(buy))
+        if cost < best[2] - 1e-9:
+            best = (combo, buy, cost)
+    return best[0], best[1]
+
+
+def _stock_reserve(skey, invoice_id, codes):
+    """Закрепить коды запаса за заказом (одной записью в файл). -> True, если все были свободны."""
+    try:
+        with _lock:
+            data = _stock_load()
+            pick = [e for e in data["items"] if e.get("key") == skey and e.get("code") in codes]
+            if len(pick) != len(set(codes)) or any(e.get("used_by") not in (None, "", str(invoice_id))
+                                                   for e in pick):
+                return False
+            for e in pick:
+                e["used_by"], e["used_at"] = str(invoice_id), time.time()
+            _stock_save(data)
+            return True
+    except Exception as e:
+        print("Запас кодов: не удалось сохранить", e)
+        return False
+
+
+def _stock_release(invoice_id):
+    """Вернуть в запас коды, которые заказ взял, но покупателю они не ушли."""
+    with _lock:
+        data = _stock_load()
+        back = [e for e in data["items"] if e.get("used_by") == str(invoice_id)]
+        for e in back:
+            e["used_by"] = e["used_at"] = None
+        if back:
+            _stock_save(data)
+    return back
+
+
+def stock_add(skey, value, code, src="", ep_order=""):
+    """Положить код в запас. -> (True, текст) или (False, причина)."""
+    code = str(code or "").strip().strip(".,;:!").strip()
+    if not _looks_like_code(code):
+        return False, f"«{code[:40]}» не похоже на код"
+    try:
+        value = int(value)
+    except (TypeError, ValueError):
+        return False, f"номинал «{value}» — не число"
+    if value <= 0:
+        return False, "номинал должен быть больше нуля"
+    with _lock:
+        data = _stock_load()
+        same = next((e for e in data["items"] if e.get("code") == code), None)
+        if same:
+            where = f"уже выдан из запаса в заказ {same['used_by']}" if same.get("used_by") else "уже есть в запасе"
+            return False, f"код {_mask(code)} {where}"
+        data["items"].append({"key": skey, "value": value, "code": code, "src": str(src or ""),
+                              "ep_order": str(ep_order or ""), "added": time.time()})
+        _stock_save(data)
+    return True, f"{value} — код {_mask(code)}{_src_text(src)}"
+
+
+def _src_text(src):
+    src = str(src or "")
+    return f" (из заказа {src})" if src.isdigit() else (f" ({src})" if src else "")
+
+
+def stock_del(code_or_tail):
+    """Убрать свободный код из запаса (полностью или по последним символам)."""
+    q = str(code_or_tail or "").strip().lstrip("…").upper()
+    if len(q) < 4:
+        return "Напишите код или хотя бы последние 4 символа: /stockdel ABCD"
+    with _lock:
+        data = _stock_load()
+        found = [e for e in data["items"] if not e.get("used_by")
+                 and (e.get("code", "").upper() == q or e.get("code", "").upper().endswith(q))]
+        if len(found) != 1:
+            return ("Такого свободного кода в запасе нет." if not found
+                    else "Под это окончание подходит несколько кодов — напишите код целиком.")
+        data["items"].remove(found[0])
+        _stock_save(data)
+    return f"🗑 Убрал из запаса: {found[0]['value']} — код {_mask(found[0]['code'])}."
+
+
+def stock_summary():
+    with _lock:
+        data = _stock_load()
+    free = [e for e in data["items"] if not e.get("used_by")]
+    used = sorted((e for e in data["items"] if e.get("used_by")), key=lambda e: float(e.get("used_at") or 0))
+    if not free:
+        text = "📦 Запас кодов пуст."
+    else:
+        lines = ["📦 Запас кодов (уже куплены, выдаются новым заказам вместо покупки):"]
+        for e in sorted(free, key=lambda e: (e.get("key", ""), -int(e["value"]))):
+            lines.append(f"• {e.get('key')}: {e['value']} — {_mask(e['code'])}{_src_text(e.get('src'))}")
+        text = "\n".join(lines)
+    if used:
+        last = used[-5:][::-1]
+        text += "\n\nПоследние выданные из запаса: " + ", ".join(
+            f"{e['value']} {_mask(e['code'])} → заказ {e['used_by']}" for e in last)
+    return text
+
+
+def stock_line():
+    """Короткая строка для отчёта при запуске."""
+    with _lock:
+        free = [e for e in _stock_load()["items"] if not e.get("used_by")]
+    if not free:
+        return None
+    counts = {}
+    for e in free:
+        counts[int(e["value"])] = counts.get(int(e["value"]), 0) + 1
+    return "📦 В запасе кодов: " + ", ".join(f"{v}×{n}" if n > 1 else str(v) for v, n in sorted(counts.items()))
+
+
+def _ep_order_value(data, product):
+    """Номинал кода по названию товара в заказе EpinBy («… 2000 TL»)."""
+    rx = re.compile(product.get("voucher_regex") or r"(\d[\d\s]*)\s*(?:tl|try|₺)", re.I)
+    for k in ("product_name", "name", "title", "product"):
+        v = data.get(k)
+        if isinstance(v, dict):
+            v = v.get("name") or v.get("title")
+        m = rx.search(str(v or ""))
+        if m:
+            return int(re.sub(r"\D", "", m.group(1)))
+    return None
+
+
+def stock_from_order(invoice_id):
+    """Коды заказа, которые куплены, но не ушли покупателю, -> в запас.
+    -> (итог, текст): итог "ok" — положил, "skip" — делать нечего, "retry" — не вышло, можно повторить."""
+    invoice_id = str(invoice_id)
+    rec = _get_record(invoice_id)
+    if not rec:
+        return "skip", f"Заказа {invoice_id} нет в журнале автовыдачи."
+    status = rec.get("status")
+    if status == "done":
+        return "skip", f"Заказ {invoice_id}: код уже отправлен покупателю — в запас не кладу."
+    if status == "stocked":
+        return "skip", f"Заказ {invoice_id}: его коды уже в запасе."
+    if status in ("new", "in_progress", "await_buyer"):
+        return "skip", f"Заказ {invoice_id} ещё в работе (статус {status}) — в запас не кладу."
+    product = _config.get("ggsel_products", {}).get(rec.get("config_key") or rec.get("product_id", "")) or {}
+    if product.get("kind") != "epinby_voucher":
+        return "skip", f"Заказ {invoice_id}: это не заказ с кодами."
+    if not rec.get("buy_started") and not rec.get("stock_codes"):
+        return "skip", f"Заказ {invoice_id}: код по нему не покупался."
+    skey = _stock_key(product)
+    plan = rec["buy_plan"] if rec.get("buy_plan") is not None else (rec.get("plan") or [])
+    got = [g for g in rec.get("got") or [] if g.get("code")]
+    known = {str(g.get("ep_order")) for g in got}
+    add = [(g.get("value"), g["code"], g.get("ep_order")) for g in got]
+    ids = [str(x) for x in rec.get("ep_orders") or []] or re.findall(r"EpinBy #(\d+)", str(rec.get("error") or ""))
+    for idx, oid in enumerate(ids):
+        if oid in known:
+            continue
+        try:
+            data = epinby_get(f"/order/{oid}") or {}
+        except Exception as e:
+            return "retry", f"Заказ {invoice_id}: EpinBy не ответил про #{oid} ({_hide(e)[:120]})."
+        if str(data.get("status") or "").upper() not in EP_DONE:
+            return "skip", f"Заказ {invoice_id}: у EpinBy заказ #{oid} в статусе {data.get('status')} — кода нет."
+        codes = _voucher_codes(data)
+        if len(codes) != 1:
+            why = "код не распознан" if not codes else f"похожих на код строк {len(codes)}"
+            return "retry", (f"Заказ {invoice_id}: в заказе EpinBy #{oid} {why}. Добавьте вручную: "
+                             f"/stockadd <номинал> <код>\nОтвет EpinBy: {_voucher_raw(data)}")
+        value = _ep_order_value(data, product)
+        if not value:
+            value = plan[idx] if len(ids) == len(plan) else (plan[0] if len(plan) == 1 else None)
+        add.append((value, codes[0], oid))
+    if any(not v for v, _c, _o in add):
+        return "retry", f"Заказ {invoice_id}: не понял номинал кода — добавьте вручную: /stockadd <номинал> <код>"
+    if not add and not rec.get("stock_codes"):
+        return "skip", f"Заказ {invoice_id}: кодов для запаса не нашёл."
+    lines, skipped, mine = [], [], []
+    for value, code, oid in add:
+        ok, text = stock_add(skey, value, code, src=invoice_id, ep_order=oid)
+        (lines if ok else skipped).append(text)
+        if ok:
+            mine.append(code)
+    back = _stock_release(invoice_id)
+    lines += [f"{e['value']} — код {_mask(e['code'])} (снова свободен)" for e in back]
+    mine += [e["code"] for e in back]
+    _set_status(invoice_id, status="stocked", error=None, stocked_at=time.time(), stocked_codes=mine)
+    text = f"📦 Заказ {invoice_id}: коды переложены в запас — их получат следующие заказы этого номинала."
+    if lines:
+        text += "\n" + "\n".join(f"• {x}" for x in lines)
+    if skipped:
+        text += "\nНе добавлено: " + "; ".join(skipped)
+    text += f"\nЕсли код всё-таки нужен этому покупателю: /code {invoice_id}"
+    return "ok", text
+
+
+def _stock_import_once():
+    """Разовый перенос в запас кодов из заказов, перечисленных в products.json → stock_import."""
+    todo = [str(x) for x in (_config or {}).get("stock_import") or [] if str(x).isdigit()]
+    with _lock:
+        done = set(_stock_load().get("imported") or [])
+    for inv in todo:
+        if inv in done:
+            continue
+        try:
+            result, text = stock_from_order(inv)
+        except Exception as e:
+            result, text = "retry", f"Заказ {inv}: ошибка {_hide(e)[:150]}"
+        if result != "retry":
+            with _lock:
+                data = _stock_load()
+                data["imported"] = sorted(set(data.get("imported") or []) | {inv})
+                _stock_save(data)
+        _notify(text if result == "ok" else f"📦 Запас кодов: {text}")
+
+
+def _stock_pull_back(invoice_id, rec):
+    """/code по заказу, чьи коды лежат в запасе: забрать их обратно и отправить покупателю."""
+    product = _config.get("ggsel_products", {}).get(rec.get("config_key") or rec.get("product_id", "")) or {}
+    with _lock:
+        data = _stock_load()
+        own = set(rec.get("stocked_codes") or [])
+        mine = [e for e in data["items"] if (e.get("code") in own if own else e.get("src") == invoice_id)]
+        gone = [e for e in mine if e.get("used_by") and e.get("used_by") != invoice_id]
+        if not mine:
+            return f"Заказ {invoice_id}: его кодов в запасе нет (убраны вручную) — выдайте вручную."
+        if gone:
+            return (f"Заказ {invoice_id}: код(ы) из него уже выданы из запаса в заказ "
+                    f"{', '.join(sorted({e['used_by'] for e in gone}))}. Выдайте этому покупателю вручную.")
+        for e in mine:
+            e["used_by"], e["used_at"] = invoice_id, time.time()
+        _stock_save(data)
+    codes = [e["code"] for e in mine]
+    try:
+        _send_voucher(invoice_id, product, rec.get("amount"), codes)
+    except Exception as e:
+        _stock_release(invoice_id)
+        return f"Заказ {invoice_id}: в чат не отправилось ({_hide(e)[:120]}) — коды остались в запасе."
+    _set_status(invoice_id, status="done", error=None)
+    _notify(f"✅ Заказ {invoice_id}: коды забраны из запаса и отправлены покупателю "
+            f"({', '.join(_mask(c) for c in codes)}).")
+    return f"✅ Заказ {invoice_id}: коды забраны из запаса и отправлены покупателю."
+
+
+def _send_voucher(invoice_id, product, total, codes):
+    block = _voucher_codes_block(codes)
+    if product.get("confirm_before_code"):
+        block += "\n\n" + VOUCHER_RECORDING_NOTE
+    text = MSG_VOUCHER.format(title=_voucher_title(product, total), codes=block,
+                              howto=product.get("howto") or VOUCHER_HOWTO)
+    fn = _hooks.get("send_chat")
+    if not fn:
+        raise RuntimeError("отправка в чат не настроена")
+    fn(invoice_id, text)
+
+
 def _deliver_voucher(invoice_id, product, info, resume=None):
     title = product.get("title", "Код")
     dry = _mix_dry(product)
     max_codes = int(product.get("max_codes", 5))
+    skey = _stock_key(product)
+    unit = product.get("unit", "TRY")
     if resume:
         plan, total = resume.get("plan") or [], resume.get("amount")
         paid_usd, paid_kind = resume.get("paid_usd"), resume.get("paid_kind")
+        held = resume.get("stock_codes")      # None — запас ещё не смотрели; [] — решено без запаса
     else:
         total, src = _voucher_amount(product, info)
         if not total:
@@ -2248,7 +2582,7 @@ def _deliver_voucher(invoice_id, product, info, resume=None):
             _notify(f"❗ Автовыдача, заказ {invoice_id} ({title}): {src}. Выдайте вручную.")
             return
         paid_usd, paid_kind = _steam_paid_usd(info)
-        plan = None
+        plan, held = None, None
     try:
         by_value = _voucher_catalog(product)
     except Exception as e:
@@ -2258,6 +2592,10 @@ def _deliver_voucher(invoice_id, product, info, resume=None):
         return
     if not plan:
         plan = _voucher_plan(total, by_value, max_codes)
+        if not plan:   # у EpinBy нет такого номинала — может, соберётся из запаса
+            s_used, s_buy = _stock_choice(skey, invoice_id, total, by_value, max_codes, None)
+            if s_used and s_buy == []:
+                plan = sorted((int(e["value"]) for e in s_used), reverse=True)
         if not plan:
             have = ", ".join(str(v) for v in sorted(by_value)) or "нет"
             _set_status(invoice_id, status="manual", error=f"нет номинала {total}")
@@ -2265,14 +2603,37 @@ def _deliver_voucher(invoice_id, product, info, resume=None):
                     f"(в наличии номиналы: {have}). Выдайте вручную." + _balance_line())
             return
         _set_status(invoice_id, status="new", amount=total, plan=plan, paid_usd=paid_usd, paid_kind=paid_kind)
-    missing = [v for v in plan if v not in by_value]
+
+    # коды из запаса (куплены раньше, но не ушли покупателю) идут вместо новой покупки
+    reserved = held is not None
+    if reserved:
+        buy = resume.get("buy_plan") if resume.get("buy_plan") is not None else plan
+    elif resume and resume.get("buy_started"):
+        held, buy = [], plan          # покупка по старой раскладке уже начиналась — не меняем её
+    else:
+        held, buy = _stock_choice(skey, invoice_id, total, by_value, max_codes, plan)
+
+    def priced(buy):
+        miss = [v for v in buy if v not in by_value]
+        picks = [] if miss else [by_value[v][0] for v in buy]
+        return miss, picks, sum(float(it.get("price") or 0) for it in picks)
+
+    missing, picks, cost = priced(buy)
     if missing:
         _set_status(invoice_id, status="manual", error=f"нет номинала {missing}")
         _notify(f"❗ Заказ {invoice_id}: {title} — коды {missing} закончились в EpinBy. Выдайте вручную.")
         return
-    picks = [by_value[v][0] for v in plan]
-    cost = sum(float(it.get("price") or 0) for it in picks)
-    listing = " + ".join(f"«{it.get('name')}» ${float(it.get('price') or 0):.2f}" for it in picks)
+
+    def describe(held, picks, cost):
+        parts = []
+        if held:
+            parts.append(f"из запаса {' + '.join(str(e['value']) for e in held)} {unit} (уже оплачены)")
+        if picks:
+            parts.append(" + ".join(f"«{it.get('name')}» ${float(it.get('price') or 0):.2f}" for it in picks)
+                         + f" = ${cost:.2f}")
+        return "; ".join(parts) or "—"
+
+    listing = describe(held, picks, cost)
 
     # номиналы, которые продаются в минус намеренно (цена ниже рынка): cost_share_by_value {"250": 2.0} —
     # выдавать, пока себестоимость не больше 2× выплаты (страховка от ошибки цены у поставщика)
@@ -2283,20 +2644,24 @@ def _deliver_voucher(invoice_id, product, info, resume=None):
         _notify(f"❗ Заказ {invoice_id}: {title} {total} — коды стоят ${cost:.2f} в EpinBy, а наша {paid_kind} "
                 f"≈ ${paid_usd:.2f}. Не покупаю (был бы минус больше допустимого), выдайте вручную.")
         return
-    if paid_usd:
+
+    def margin_text(held, cost):
+        if not paid_usd:
+            return ""
         diff = paid_usd - cost
-        margin = (f"\nНаша {paid_kind} ≈ ${paid_usd:.2f}, " +
-                  (f"прибыль ≈ ${diff:.2f}" if diff >= 0 else f"убыток ≈ ${-diff:.2f} (номинал {total} в минус намеренно)"))
-    else:
-        margin = ""
+        note = " (коды из запаса оплачены раньше)" if held else ""
+        return (f"\nНаша {paid_kind} ≈ ${paid_usd:.2f}, " +
+                (f"прибыль ≈ ${diff:.2f}{note}" if diff >= 0
+                 else f"убыток ≈ ${-diff:.2f} (номинал {total} в минус намеренно)"))
 
     confirm_first = bool(product.get("confirm_before_code"))
     if dry:
         _set_status(invoice_id, status="dry_run")
         flow = ("сначала отправил бы покупателю предупреждение о видеозаписи, после ответа «Готов» купил бы код"
                 if confirm_first else "код отправил бы покупателю в чат")
-        _notify(f"🧪 Тест. Заказ {invoice_id}: {title} {total}.\nКупил бы в EpinBy: {listing} = ${cost:.2f}"
-                f"{margin}\nПорядок: {flow}. Ничего не куплено и не отправлено (тестовый режим)." + _balance_line())
+        _notify(f"🧪 Тест. Заказ {invoice_id}: {title} {total}.\nВзял бы: {listing}"
+                f"{margin_text(held, cost)}\nПорядок: {flow}. Ничего не куплено и не отправлено (тестовый режим)."
+                + _balance_line())
         return
 
     if confirm_first and not (resume and resume.get("confirmed")):
@@ -2319,13 +2684,25 @@ def _deliver_voucher(invoice_id, product, info, resume=None):
         _set_status(invoice_id, status="await_buyer", baseline_id=baseline, seen_id=baseline,
                     warned_at=time.time(), reminders=0)
         _notify(f"⏳ Заказ {invoice_id}: {title} {total} — покупателю отправлено предупреждение о видеозаписи, "
-                f"жду ответа «Готов». Код куплю после ответа ({listing} = ${cost:.2f}).\n"
+                f"жду ответа «Готов». Код выдам после ответа ({listing}).\n"
                 f"Выдать сразу, не дожидаясь: /code {invoice_id}")
         return
 
-    _set_status(invoice_id, status="in_progress", buy_started=True)
-    codes, done_orders = [], []
-    for idx, (value, item) in enumerate(zip(plan, picks)):
+    if not reserved:
+        if held and not _stock_reserve(skey, invoice_id, [e["code"] for e in held]):
+            held, buy = [], plan      # запас успел уйти в другой заказ — покупаем как обычно
+            missing, picks, cost = priced(buy)
+            if missing:
+                _set_status(invoice_id, status="manual", error=f"нет номинала {missing}")
+                _notify(f"❗ Заказ {invoice_id}: {title} — коды {missing} закончились в EpinBy. Выдайте вручную.")
+                return
+            listing = describe(held, picks, cost)
+        held = [{"value": int(e["value"]), "code": e["code"], "src": e.get("src", "")} for e in held]
+        _set_status(invoice_id, stock_codes=held, buy_plan=buy)
+
+    _set_status(invoice_id, status="in_progress", **({"buy_started": True} if buy else {}))
+    codes, done_orders, got = [e["code"] for e in held], [], []
+    for idx, (value, item) in enumerate(zip(buy, picks)):
         pid = int(item["id"])
         key = f"ggsel-{invoice_id}-v{idx}-{value}"   # тот же ключ после перезапуска — тот же заказ, без дубля
         order = None
@@ -2343,9 +2720,9 @@ def _deliver_voucher(invoice_id, product, info, resume=None):
                 time.sleep(min(5 * 2 ** attempt, 120))
         if order is None:
             _set_status(invoice_id, status="manual", error=err[:300])
-            got = f"\nУже получены коды: {', '.join(codes)}" if codes else ""
+            got_line = f"\nУже получены коды: {', '.join(codes)}" if codes else ""
             _notify(f"❗ Заказ {invoice_id}: {title} {total} — EpinBy не принял заказ кода {value}: {err}."
-                    f"{got}\nДоделайте вручную." + _balance_line())
+                    f"{got_line}\nДоделайте вручную." + _balance_line())
             return
         order_id = order.get("order_id")
         last = {"data": order}
@@ -2358,43 +2735,45 @@ def _deliver_voucher(invoice_id, product, info, resume=None):
         status = _poll(status_now, EP_DONE | EP_FAILED, label=f"Заказ {invoice_id}")
         if status not in EP_DONE:
             _set_status(invoice_id, status="manual", error=f"EpinBy #{order_id}: {status}")
-            got = f"\nУже получены коды: {', '.join(codes)}" if codes else ""
+            got_line = f"\nУже получены коды: {', '.join(codes)}" if codes else ""
             _notify(f"❗ Заказ {invoice_id}: {title} {total} — EpinBy #{order_id} (код {value}): статус {status}."
-                    f"{got}\nПроверьте в EpinBy и доделайте вручную." + _balance_line())
+                    f"{got_line}\nПроверьте в EpinBy и доделайте вручную." + _balance_line())
             return
         got_codes = _voucher_codes(last["data"])
         if not got_codes:
             _set_status(invoice_id, status="manual", error=f"EpinBy #{order_id}: код не пришёл в API",
                         ep_orders=done_orders + [str(order_id)])
-            got = f"\nУже получены коды: {', '.join(codes)}" if codes else ""
+            got_line = f"\nУже получены коды: {', '.join(codes)}" if codes else ""
             _notify(f"❗ Заказ {invoice_id}: {title} {total} — EpinBy выполнил заказ #{order_id} (код {value}), "
                     f"но бот не узнал код в ответе. Возьмите его в кабинете EpinBy и отправьте покупателю "
-                    f"(или /code {invoice_id} — бот перечитает заказ без новой покупки).{got}\n"
+                    f"(или /code {invoice_id} — бот перечитает заказ без новой покупки; "
+                    f"/tostock {invoice_id} — переложит код в запас для следующего заказа).{got_line}\n"
                     f"Ответ EpinBy: {_voucher_raw(last['data'])}")
             return
         codes += got_codes
         done_orders.append(str(order_id))
-        _set_status(invoice_id, ep_orders=list(done_orders))
+        got += [{"value": value if len(got_codes) == 1 else None, "code": c, "ep_order": str(order_id)}
+                for c in got_codes]
+        _set_status(invoice_id, ep_orders=list(done_orders), got=got)
 
-    codes_block = _voucher_codes_block(codes)
-    if confirm_first:
-        codes_block += "\n\n" + VOUCHER_RECORDING_NOTE
-    text = MSG_VOUCHER.format(title=_voucher_title(product, total), codes=codes_block,
-                              howto=product.get("howto") or VOUCHER_HOWTO)
-    fn = _hooks.get("send_chat")
     try:
-        if not fn:
-            raise RuntimeError("отправка в чат не настроена")
-        fn(invoice_id, text)
+        _send_voucher(invoice_id, product, total, codes)
     except Exception as e:
         _set_status(invoice_id, status="manual", error="код куплен, но не отправлен в чат")
         _notify(f"❗ Заказ {invoice_id}: {title} {total} — код куплен, но в чат GGSel не отправился "
                 f"({_hide(e)[:150]}). Отправьте покупателю вручную:\n" + "\n".join(codes))
         return
     _set_status(invoice_id, status="done")
+    src_line = ""
+    if held:
+        srcs = sorted({str(e.get("src")) for e in held if str(e.get("src") or "").isdigit()})
+        items = ", ".join(f"{e['value']} {_mask(e['code'])}" for e in held)
+        src_line = (f"\nИз запаса: {items}"
+                    + (f" (куплены для заказа {', '.join(srcs)})" if srcs else ""))
+    ep_line = f"\nEpinBy: {describe([], picks, cost)}, заказ #{', #'.join(done_orders)}" if done_orders else ""
     _notify(f"✅ Заказ {invoice_id} выдан автоматически: {title} {total} — код отправлен покупателю в чат "
-            f"({', '.join(_mask(c) for c in codes)}).\nEpinBy: {listing}, заказ #{', #'.join(done_orders)}"
-            f"{margin}" + _balance_line())
+            f"({', '.join(_mask(c) for c in codes)}).{src_line}{ep_line}"
+            f"{margin_text(held, cost)}" + (_balance_line() if done_orders else ""))
 
 
 # ---------------------------------------------------------------- ключи PacketUP HUB: Fortnite Crew и т.п.
@@ -2657,6 +3036,12 @@ def _voucher_startup_report():
                 lines.append(voucher_card_check(key, product, by_value))
         except Exception as e:
             lines.append(f"🎟 {product.get('title', key)}: {mode}; каталог не получен ({_hide(e)[:80]})")
+    try:
+        line = stock_line()
+        if line:
+            lines.append(line)
+    except Exception:
+        pass
     return "\n".join(lines)
 
 

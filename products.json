@@ -659,7 +659,8 @@
       "dry_run_env": "VOUCHER_DRY_RUN",
       "dry_run_default": "1",
       "max_cost_share": 1.0,
-      "max_codes": 5
+      "max_codes": 5,
+      "confirm_before_code": true
     },
     "psn_tr": {
       "_comment": "Пополнение PSN Турция кодами EpinBy. Номинал — из опций заказа («500 TL»), сумму можно сложить из нескольких кодов (до max_codes). Карточка находится по названию (title_rules); номер карточки можно добавить ключом с этими же настройками.",
@@ -675,7 +676,8 @@
       "dry_run_env": "VOUCHER_DRY_RUN",
       "dry_run_default": "1",
       "max_cost_share": 1.0,
-      "max_codes": 5
+      "max_codes": 5,
+      "confirm_before_code": true
     }
   }
 }

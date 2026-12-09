@@ -169,9 +169,9 @@ def load_config():
     return _config
 
 
-def setup(notify, send_chat, hide, product_data=None):
+def setup(notify, send_chat, hide, product_data=None, read_chat=None):
     """Вызывается из main.py один раз при запуске."""
-    _hooks.update(notify=notify, send_chat=send_chat, hide=hide, product_data=product_data)
+    _hooks.update(notify=notify, send_chat=send_chat, hide=hide, product_data=product_data, read_chat=read_chat)
     if not ENABLED:
         print("Автовыдача выключена (AUTODELIVERY не равно on).")
         return
@@ -223,6 +223,7 @@ def setup(notify, send_chat, hide, product_data=None):
         text += "\n\n" + report
     notify(text)
     _resume_unfinished()
+    threading.Thread(target=_buyer_watch_loop, name="buyer-watch", daemon=True).start()
 
 
 def is_on():
@@ -1881,6 +1882,112 @@ VOUCHER_HOWTO = (
 )
 
 
+MSG_VOUCHER_WARN = (
+    "Здравствуйте! Спасибо за покупку 🙌\n"
+    "Ваш заказ: {title}.\n\n"
+    "📹 Перед получением кода обязательно включите запись экрана:\n"
+    "• запись должна начаться ДО получения кода и идти без остановки до успешной активации;\n"
+    "• без склеек, обрезки, пауз и монтажа;\n"
+    "• в кадре должны быть этот чат с кодом, ввод кода в PlayStation Store и результат активации.\n\n"
+    "❗ Видео, начатое после получения кода, не принимается — без такой записи претензии "
+    "по коду не рассматриваются.\n\n"
+    "Когда включите запись — напишите в этот чат «Готов», и код придёт автоматически."
+)
+MSG_VOUCHER_REMIND = (
+    "Чтобы получить код: включите запись экрана и напишите в чат «Готов» — код придёт автоматически."
+)
+VOUCHER_RECORDING_NOTE = "📹 Не останавливайте запись экрана до завершения активации."
+# ответ покупателя «готов / прочитал / хорошо / ок / +» и т.п.
+_READY_RE = re.compile(r"готов|прочит|прочт|хорошо|окей|оке[йи]?\b|\bок\b|\bok\b|okay|ready|понял|поняла|понятн|"
+                       r"соглас|\bда\b|включил|записыва|запись идет|запись идёт|давай|^\s*\+\s*$|\+\s*$", re.I)
+WATCH_EVERY = 20            # сек между проверками чатов
+WATCH_MAX_DAYS = 7          # потом — в ручную выдачу
+WATCH_REMINDERS = 2
+
+
+def _voucher_title(product, total):
+    return f"{product.get('card_name') or 'Подарочная карта ' + product.get('title', 'Код')} — " \
+           f"{total} {product.get('unit', 'TRY')}"
+
+
+def _chat_max_id(invoice_id):
+    fn = _hooks.get("read_chat")
+    msgs = fn(invoice_id) if fn else None
+    ids = [int(m.get("id")) for m in msgs or [] if str(m.get("id") or "").isdigit()]
+    return max(ids) if ids else 0
+
+
+def _is_buyer(msg):
+    return str(msg.get("buyer")).lower() in ("1", "true", "yes") and \
+        str(msg.get("deleted") or "0").lower() in ("0", "false", "none", "")
+
+
+def _buyer_watch_loop():
+    """Ждёт ответа покупателя «Готов» по заказам с кодами (статус await_buyer) и запускает выдачу."""
+    while True:
+        try:
+            _buyer_watch_once()
+        except Exception as e:
+            print("Ожидание ответов покупателей: ошибка", _hide(e)[:200])
+        time.sleep(WATCH_EVERY)
+
+
+def _buyer_watch_once():
+    fn = _hooks.get("read_chat")
+    if not fn:
+        return
+    with _lock:
+        state = _load_state()
+    for inv, rec in state.items():
+        if rec.get("status") != "await_buyer":
+            continue
+        product = _config.get("ggsel_products", {}).get(rec.get("config_key") or rec.get("product_id", ""))
+        if not product:
+            continue
+        if time.time() - float(rec.get("warned_at") or time.time()) > WATCH_MAX_DAYS * 86400:
+            _set_status(inv, status="manual", error="покупатель не ответил «Готов»")
+            _notify(f"⚠️ Заказ {inv}: {_voucher_title(product, rec.get('amount'))} — покупатель "
+                    f"{WATCH_MAX_DAYS} дней не ответил «Готов». Код не покупал, решите вручную.")
+            continue
+        msgs = fn(inv)
+        if msgs is None:
+            continue
+        seen = int(rec.get("seen_id") or rec.get("baseline_id") or 0)
+        new = sorted((m for m in msgs if _is_buyer(m) and str(m.get("id") or "").isdigit()
+                      and int(m["id"]) > seen), key=lambda m: int(m["id"]))
+        if not new:
+            continue
+        ready = next((m for m in new if _READY_RE.search(str(m.get("message") or ""))), None)
+        if ready:
+            confirm_voucher(inv, f"покупатель написал: «{str(ready.get('message'))[:60]}»")
+            continue
+        _set_status(inv, seen_id=int(new[-1]["id"]))
+        if int(rec.get("reminders") or 0) < WATCH_REMINDERS:
+            _send_chat(inv, MSG_VOUCHER_REMIND)
+            _set_status(inv, reminders=int(rec.get("reminders") or 0) + 1)
+
+
+def confirm_voucher(invoice_id, why="подтверждено вручную"):
+    """Покупатель готов (или менеджер скомандовал /code): покупаем и отправляем код. -> текст для ответа."""
+    invoice_id = str(invoice_id)
+    with _lock:
+        state = _load_state()
+        rec = state.get(invoice_id)
+        if not rec or rec.get("status") != "await_buyer":
+            status = rec.get("status") if rec else None
+            return (f"Заказ {invoice_id} не ждёт ответа покупателя"
+                    + (f" (статус: {status})." if status else " (его нет в журнале автовыдачи)."))
+        rec.update(status="in_progress", confirmed=True, confirm_note=why, updated=time.time())
+        _save_state(state)
+    product = _config.get("ggsel_products", {}).get(rec.get("config_key") or rec.get("product_id", ""))
+    if not product:
+        _set_status(invoice_id, status="manual", error="нет настроек карточки")
+        return f"Заказ {invoice_id}: нет настроек карточки — выдайте вручную."
+    _notify(f"▶️ Заказ {invoice_id}: {why} — покупаю и отправляю код.")
+    threading.Thread(target=_deliver_safe, args=(invoice_id, product, None, dict(rec)), daemon=True).start()
+    return f"⏳ Заказ {invoice_id}: покупаю код и отправляю покупателю. Итог придёт сюда."
+
+
 def _voucher_codes_block(codes):
     if len(codes) == 1:
         return f"Ваш код:\n{codes[0]}"
@@ -2066,10 +2173,33 @@ def _deliver_voucher(invoice_id, product, info, resume=None):
         return
     margin = f"\nНаша {paid_kind} ≈ ${paid_usd:.2f}, прибыль ≈ ${paid_usd - cost:.2f}" if paid_usd else ""
 
+    confirm_first = bool(product.get("confirm_before_code"))
     if dry:
         _set_status(invoice_id, status="dry_run")
+        flow = ("сначала отправил бы покупателю предупреждение о видеозаписи, после ответа «Готов» купил бы код"
+                if confirm_first else "код отправил бы покупателю в чат")
         _notify(f"🧪 Тест. Заказ {invoice_id}: {title} {total}.\nКупил бы в EpinBy: {listing} = ${cost:.2f}"
-                f"{margin}\nКод отправил бы покупателю в чат. Ничего не куплено (тестовый режим)." + _balance_line())
+                f"{margin}\nПорядок: {flow}. Ничего не куплено и не отправлено (тестовый режим)." + _balance_line())
+        return
+
+    if confirm_first and not (resume and resume.get("confirmed")):
+        # сначала предупреждение о видеозаписи; код — после ответа покупателя «Готов» (_buyer_watch_loop)
+        baseline = _chat_max_id(invoice_id)
+        fn = _hooks.get("send_chat")
+        try:
+            if not fn:
+                raise RuntimeError("отправка в чат не настроена")
+            fn(invoice_id, product.get("warn_text") or MSG_VOUCHER_WARN.format(title=_voucher_title(product, total)))
+        except Exception as e:
+            _set_status(invoice_id, status="manual", error="предупреждение не отправилось")
+            _notify(f"❗ Заказ {invoice_id}: {title} {total} — не смог отправить покупателю предупреждение о "
+                    f"видеозаписи ({_hide(e)[:150]}). Код не покупал, выдайте вручную.")
+            return
+        _set_status(invoice_id, status="await_buyer", baseline_id=baseline, seen_id=baseline,
+                    warned_at=time.time(), reminders=0)
+        _notify(f"⏳ Заказ {invoice_id}: {title} {total} — покупателю отправлено предупреждение о видеозаписи, "
+                f"жду ответа «Готов». Код куплю после ответа ({listing} = ${cost:.2f}).\n"
+                f"Выдать сразу, не дожидаясь: /code {invoice_id}")
         return
 
     _set_status(invoice_id, status="in_progress")
@@ -2123,9 +2253,11 @@ def _deliver_voucher(invoice_id, product, info, resume=None):
         codes += got_codes
         done_orders.append(str(order_id))
 
-    text = MSG_VOUCHER.format(title=f"{product.get('card_name') or 'Подарочная карта ' + title} — "
-                                    f"{total} {product.get('unit', 'TRY')}",
-                              codes=_voucher_codes_block(codes), howto=product.get("howto") or VOUCHER_HOWTO)
+    codes_block = _voucher_codes_block(codes)
+    if confirm_first:
+        codes_block += "\n\n" + VOUCHER_RECORDING_NOTE
+    text = MSG_VOUCHER.format(title=_voucher_title(product, total), codes=codes_block,
+                              howto=product.get("howto") or VOUCHER_HOWTO)
     fn = _hooks.get("send_chat")
     try:
         if not fn:

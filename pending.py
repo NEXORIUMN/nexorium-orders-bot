@@ -58,6 +58,7 @@ COMMANDS_FRAGMENT = ("fragment", "фрагмент")
 COMMANDS_STARS = ("stars", "звезды", "звёзды")
 COMMANDS_EPIN = ("epin", "епин")
 COMMANDS_PRODUCT = ("product", "карточка")
+COMMANDS_CODE = ("code", "код")
 
 
 def _product_text(card_id):
@@ -780,7 +781,8 @@ HELP = (
     "/fragment @username 50 — тест покупки звёзд без оплаты (счёт создаётся, но не оплачивается)\n"
     "/stars 12345678 — выдать звёзды по заказу через Fragment, если автовыдача не прошла (с оплатой!)\n"
     "/epin playstation turkey — поиск товаров в каталоге EpinBy (коды и пополнения), без покупки\n"
-    "/product 105388305 — карточка GGSel: опции, варианты и проверка автовыдачи"
+    "/product 105388305 — карточка GGSel: опции, варианты и проверка автовыдачи\n"
+    "/code 12345678 — выдать код (PSN и т.п.), не дожидаясь ответа покупателя «Готов»"
 )
 
 
@@ -841,7 +843,7 @@ def _handle_message(msg):
     chat, user = msg.get("chat") or {}, msg.get("from")
     known = (cmd in COMMANDS_PENDING or cmd in COMMANDS_ORDER or cmd in COMMANDS_FRAGMENT
              or cmd in COMMANDS_STARS or cmd in COMMANDS_EPIN or cmd in COMMANDS_PRODUCT
-             or cmd in ("start", "help"))
+             or cmd in COMMANDS_CODE or cmd in ("start", "help"))
     if not known:
         return
     if not _allowed(chat, user):
@@ -860,6 +862,18 @@ def _handle_message(msg):
         raw_mode = bool(re.search(r"\b(raw|все|full)\b", args.lower()))
         for inv in invs:
             _send(chat_id, _order_text(inv, raw_mode), reply_to=msg.get("message_id"))
+        return
+    if cmd in COMMANDS_CODE:
+        inv = re.sub(r"\D", "", args)
+        if not inv:
+            _send(chat_id, "Напишите номер заказа: /code 12345678", reply_to=msg.get("message_id"))
+            return
+        import autodelivery
+        try:
+            text = autodelivery.confirm_voucher(inv, "менеджер скомандовал /code")
+        except Exception as e:
+            text = f"❌ /code: ошибка {_hide(e)[:200]}"
+        _send(chat_id, html.escape(text), reply_to=msg.get("message_id"))
         return
     if cmd in COMMANDS_PRODUCT:
         card = re.sub(r"\D", "", args)
@@ -987,7 +1001,8 @@ def _poll_loop():
                 {"command": "fragment", "description": "Проверка Fragment (звёзды), без оплаты"},
                 {"command": "stars", "description": "Выдать звёзды по заказу через Fragment (с оплатой)"},
                 {"command": "epin", "description": "Поиск в каталоге EpinBy, без покупки"},
-                {"command": "product", "description": "Карточка GGSel: опции и проверка автовыдачи"}]
+                {"command": "product", "description": "Карточка GGSel: опции и проверка автовыдачи"},
+                {"command": "code", "description": "Выдать код, не дожидаясь «Готов» покупателя"}]
         tg("setMyCommands", commands=cmds)
     except Exception as e:
         print("Команды:", _hide(e)[:200])

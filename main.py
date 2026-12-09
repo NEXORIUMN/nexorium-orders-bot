@@ -182,6 +182,24 @@ def send_chat(invoice_id, text):
         raise RuntimeError(f"GGSel не принял сообщение, код {r.status_code}: {r.text[:200]}")
 
 
+def read_chat(invoice_id, count=50):
+    """Сообщения чата заказа GGSel: [{id, message, buyer, seller, deleted, date_written, ...}] или None."""
+    try:
+        r = requests.get(f"{API_BASE}/debates/v2",
+                         params={"token": get_token(), "id_i": invoice_id, "count": count},
+                         headers={"Accept": "application/json"}, timeout=20)
+        if not r.ok:
+            print(f"Чат заказа {invoice_id}: не прочитан, код {r.status_code}: {r.text[:200]}")
+            return None
+        data = r.json()
+        if isinstance(data, dict):
+            data = data.get("items") or data.get("messages") or data.get("content") or data.get("data") or []
+        return data if isinstance(data, list) else None
+    except Exception as e:
+        print(f"Чат заказа {invoice_id}: не прочитан:", hide(e)[:200])
+        return None
+
+
 def sale_product_id(sale):
     product = sale.get("product") or {}
     return str(product.get("id") or sale.get("product_id") or sale.get("id_goods") or "")
@@ -288,7 +306,8 @@ def main():
     if notify("✅ Бот заказов GGSel запущен, связь с GGSel есть. Жду новые заказы."):
         print("Telegram: сообщение о запуске отправлено.")
 
-    autodelivery.setup(notify=notify, send_chat=send_chat, hide=hide, product_data=get_product_data)
+    autodelivery.setup(notify=notify, send_chat=send_chat, hide=hide, product_data=get_product_data,
+                       read_chat=read_chat)
 
     seen = load_seen()
     if seen is None:

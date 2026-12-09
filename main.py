@@ -182,22 +182,43 @@ def send_chat(invoice_id, text):
         raise RuntimeError(f"GGSel не принял сообщение, код {r.status_code}: {r.text[:200]}")
 
 
-def read_chat(invoice_id, count=50):
+read_chat_error = {}   # invoice_id -> текст последней ошибки чтения чата (для /chat и уведомлений)
+
+
+def read_chat(invoice_id, count=None):
     """Сообщения чата заказа GGSel: [{id, message, buyer, seller, deleted, date_written, ...}] или None."""
-    try:
-        r = requests.get(f"{API_BASE}/debates/v2",
-                         params={"token": get_token(), "id_i": invoice_id, "count": count},
-                         headers={"Accept": "application/json"}, timeout=20)
-        if not r.ok:
-            print(f"Чат заказа {invoice_id}: не прочитан, код {r.status_code}: {r.text[:200]}")
-            return None
-        data = r.json()
-        if isinstance(data, dict):
-            data = data.get("items") or data.get("messages") or data.get("content") or data.get("data") or []
-        return data if isinstance(data, list) else None
-    except Exception as e:
-        print(f"Чат заказа {invoice_id}: не прочитан:", hide(e)[:200])
-        return None
+    attempts = [{"count": count}] if count else []
+    attempts += [{}]          # без лишних параметров — как в документации
+    last = None
+    for extra in attempts:
+        try:
+            params = {"token": get_token(), "id_i": invoice_id, **extra}
+            r = requests.get(f"{API_BASE}/debates/v2", params=params,
+                             headers={"Accept": "application/json"}, timeout=20)
+            if not r.ok:
+                last = f"код {r.status_code}: {r.text[:200]}"
+                continue
+            data = r.json()
+            if isinstance(data, dict):
+                inner = None
+                for key in ("items", "messages", "content", "data", "debates"):
+                    if isinstance(data.get(key), list):
+                        inner = data[key]
+                        break
+                if inner is None:
+                    last = f"неожиданный ответ: {str(data)[:200]}"
+                    continue
+                data = inner
+            if not isinstance(data, list):
+                last = f"неожиданный ответ: {str(data)[:200]}"
+                continue
+            read_chat_error.pop(str(invoice_id), None)
+            return data
+        except Exception as e:
+            last = hide(e)[:200]
+    read_chat_error[str(invoice_id)] = hide(last or "неизвестная ошибка")
+    print(f"Чат заказа {invoice_id}: не прочитан — {read_chat_error[str(invoice_id)]}")
+    return None
 
 
 def sale_product_id(sale):
@@ -307,7 +328,7 @@ def main():
         print("Telegram: сообщение о запуске отправлено.")
 
     autodelivery.setup(notify=notify, send_chat=send_chat, hide=hide, product_data=get_product_data,
-                       read_chat=read_chat)
+                       read_chat=read_chat, read_chat_error=read_chat_error)
 
     seen = load_seen()
     if seen is None:

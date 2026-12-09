@@ -59,6 +59,33 @@ COMMANDS_STARS = ("stars", "звезды", "звёзды")
 COMMANDS_EPIN = ("epin", "епин")
 COMMANDS_PRODUCT = ("product", "карточка")
 COMMANDS_CODE = ("code", "код")
+COMMANDS_CHAT = ("chat", "чат")
+
+
+def _chat_text(inv):
+    """Что бот видит в чате заказа и в каком состоянии автовыдача — для разбора задержек."""
+    import autodelivery
+    rec = autodelivery._get_record(inv) or {}
+    lines = [f"💬 Заказ {inv}"]
+    if rec:
+        fields = {k: rec.get(k) for k in ("status", "amount", "plan", "baseline_id", "seen_id", "reminders",
+                                          "chat_fails", "error") if rec.get(k) not in (None, "", [])}
+        lines.append("Автовыдача: " + ", ".join(f"{k}={v}" for k, v in fields.items()))
+    else:
+        lines.append("Автовыдача: заказа нет в журнале")
+    fn = autodelivery._hooks.get("read_chat")
+    msgs = fn(inv) if fn else None
+    if msgs is None:
+        err = (autodelivery._hooks.get("read_chat_error") or {}).get(str(inv), "нет функции чтения")
+        lines.append(f"Чат: не прочитан — {err}")
+        return "\n".join(lines)
+    lines.append(f"Чат: {len(msgs)} сообщ." + (f", поля: {', '.join(sorted(msgs[0].keys()))}" if msgs else ""))
+    for m in msgs[-6:]:
+        who = "покупатель" if autodelivery._is_buyer(m) else "продавец/бот"
+        text = str(m.get("message") or "").replace("\n", " ")[:40]
+        ready = " ✅«Готов»" if autodelivery._is_buyer(m) and autodelivery._READY_RE.search(text) else ""
+        lines.append(f"• id {m.get('id')} · {who} (buyer={m.get('buyer')}, seller={m.get('seller')}) · {text}{ready}")
+    return "\n".join(lines)
 
 
 def _product_text(card_id):
@@ -782,7 +809,8 @@ HELP = (
     "/stars 12345678 — выдать звёзды по заказу через Fragment, если автовыдача не прошла (с оплатой!)\n"
     "/epin playstation turkey — поиск товаров в каталоге EpinBy (коды и пополнения), без покупки\n"
     "/product 105388305 — карточка GGSel: опции, варианты и проверка автовыдачи\n"
-    "/code 12345678 — выдать код (PSN и т.п.), не дожидаясь ответа покупателя «Готов»"
+    "/code 12345678 — выдать код (PSN и т.п.), не дожидаясь ответа покупателя «Готов»\n"
+    "/chat 12345678 — что бот видит в чате заказа и статус автовыдачи"
 )
 
 
@@ -843,7 +871,7 @@ def _handle_message(msg):
     chat, user = msg.get("chat") or {}, msg.get("from")
     known = (cmd in COMMANDS_PENDING or cmd in COMMANDS_ORDER or cmd in COMMANDS_FRAGMENT
              or cmd in COMMANDS_STARS or cmd in COMMANDS_EPIN or cmd in COMMANDS_PRODUCT
-             or cmd in COMMANDS_CODE or cmd in ("start", "help"))
+             or cmd in COMMANDS_CODE or cmd in COMMANDS_CHAT or cmd in ("start", "help"))
     if not known:
         return
     if not _allowed(chat, user):
@@ -862,6 +890,20 @@ def _handle_message(msg):
         raw_mode = bool(re.search(r"\b(raw|все|full)\b", args.lower()))
         for inv in invs:
             _send(chat_id, _order_text(inv, raw_mode), reply_to=msg.get("message_id"))
+        return
+    if cmd in COMMANDS_CHAT:
+        inv = re.sub(r"\D", "", args)
+        if not inv:
+            _send(chat_id, "Напишите номер заказа: /chat 12345678", reply_to=msg.get("message_id"))
+            return
+
+        def work_chat():
+            try:
+                text = _chat_text(inv)
+            except Exception as e:
+                text = f"❌ /chat: ошибка {_hide(e)[:200]}"
+            _send(chat_id, html.escape(text)[:4000], reply_to=msg.get("message_id"))
+        threading.Thread(target=work_chat, daemon=True).start()
         return
     if cmd in COMMANDS_CODE:
         inv = re.sub(r"\D", "", args)

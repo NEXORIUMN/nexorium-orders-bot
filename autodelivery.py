@@ -169,9 +169,10 @@ def load_config():
     return _config
 
 
-def setup(notify, send_chat, hide, product_data=None, read_chat=None):
+def setup(notify, send_chat, hide, product_data=None, read_chat=None, read_chat_error=None):
     """Вызывается из main.py один раз при запуске."""
-    _hooks.update(notify=notify, send_chat=send_chat, hide=hide, product_data=product_data, read_chat=read_chat)
+    _hooks.update(notify=notify, send_chat=send_chat, hide=hide, product_data=product_data, read_chat=read_chat,
+                  read_chat_error=read_chat_error if read_chat_error is not None else {})
     if not ENABLED:
         print("Автовыдача выключена (AUTODELIVERY не равно on).")
         return
@@ -1951,7 +1952,15 @@ def _buyer_watch_once():
             continue
         msgs = fn(inv)
         if msgs is None:
+            fails = int(rec.get("chat_fails") or 0) + 1
+            _set_status(inv, chat_fails=fails)
+            if fails == 3:   # ~1 минута подряд не читается — сообщаем один раз
+                err = (_hooks.get("read_chat_error") or {}).get(str(inv), "причина неизвестна")
+                _notify(f"⚠️ Заказ {inv}: не могу прочитать чат GGSel, чтобы увидеть «Готов» ({err}). "
+                        f"Если покупатель ответил — выдайте код командой /code {inv}")
             continue
+        if rec.get("chat_fails"):
+            _set_status(inv, chat_fails=0)
         seen = int(rec.get("seen_id") or rec.get("baseline_id") or 0)
         new = sorted((m for m in msgs if _is_buyer(m) and str(m.get("id") or "").isdigit()
                       and int(m["id"]) > seen), key=lambda m: int(m["id"]))
@@ -1973,10 +1982,13 @@ def confirm_voucher(invoice_id, why="подтверждено вручную"):
     with _lock:
         state = _load_state()
         rec = state.get(invoice_id)
-        if not rec or rec.get("status") != "await_buyer":
-            status = rec.get("status") if rec else None
+        status = rec.get("status") if rec else None
+        # можно: ждём «Готов»; или заказ ушёл в ручную выдачу ДО покупки кода (например, не загрузился каталог)
+        retry_ok = status in ("manual", "error") and rec.get("plan") and not rec.get("buy_started")
+        if not rec or not (status == "await_buyer" or retry_ok):
+            extra = " — код по нему уже покупался, проверьте в EpinBy" if rec and rec.get("buy_started") else ""
             return (f"Заказ {invoice_id} не ждёт ответа покупателя"
-                    + (f" (статус: {status})." if status else " (его нет в журнале автовыдачи)."))
+                    + (f" (статус: {status}){extra}." if status else " (его нет в журнале автовыдачи)."))
         rec.update(status="in_progress", confirmed=True, confirm_note=why, updated=time.time())
         _save_state(state)
     product = _config.get("ggsel_products", {}).get(rec.get("config_key") or rec.get("product_id", ""))
@@ -2223,7 +2235,7 @@ def _deliver_voucher(invoice_id, product, info, resume=None):
                 f"Выдать сразу, не дожидаясь: /code {invoice_id}")
         return
 
-    _set_status(invoice_id, status="in_progress")
+    _set_status(invoice_id, status="in_progress", buy_started=True)
     codes, done_orders = [], []
     for idx, (value, item) in enumerate(zip(plan, picks)):
         pid = int(item["id"])

@@ -2661,7 +2661,15 @@ def _deliver_voucher(invoice_id, product, info, resume=None):
     # выдавать, пока себестоимость не больше 2× выплаты (страховка от ошибки цены у поставщика)
     share = float(product.get("max_cost_share", 1.0))
     share = float((product.get("cost_share_by_value") or {}).get(str(total), share))
-    if paid_usd and cost > paid_usd * share:
+    # max_cost_usd_by_value {"10": 1.0}: дешёвый номинал выдаём всегда, даже в минус, —
+    # лишь бы код стоил не больше $1 (страховка от ошибки цены у поставщика)
+    cap = (product.get("max_cost_usd_by_value") or {}).get(str(total))
+    if cap is not None and cost > float(cap):
+        _set_status(invoice_id, status="manual", error="себестоимость выше предела")
+        _notify(f"❗ Заказ {invoice_id}: {title} {total} — коды стоят ${cost:.2f} в EpinBy, а предел для этого "
+                f"номинала ${float(cap):.2f}. Не покупаю (похоже на ошибку цены), выдайте вручную.")
+        return
+    if cap is None and paid_usd and cost > paid_usd * share:
         _set_status(invoice_id, status="manual", error="себестоимость выше оплаты")
         _notify(f"❗ Заказ {invoice_id}: {title} {total} — коды стоят ${cost:.2f} в EpinBy, а наша {paid_kind} "
                 f"≈ ${paid_usd:.2f}. Не покупаю (был бы минус больше допустимого), выдайте вручную.")

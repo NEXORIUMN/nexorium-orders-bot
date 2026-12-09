@@ -725,6 +725,9 @@
       "dry_run_env": "VOUCHER_DRY_RUN",
       "dry_run_default": "0",
       "max_cost_share": 1.0,
+      "max_cost_usd_by_value": {
+        "10": 1.0
+      },
       "max_codes": 5,
       "confirm_before_code": true,
       "stock_key": "appstore_tr",

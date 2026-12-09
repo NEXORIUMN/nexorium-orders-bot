@@ -1948,6 +1948,10 @@ def _buyer_watch_loop():
             _buyer_watch_once()
         except Exception as e:
             print("Ожидание ответов покупателей: ошибка", _hide(e)[:200])
+        try:
+            _activation_watch_once()
+        except Exception as e:
+            print("Проверка активации ключей: ошибка", _hide(e)[:200])
         time.sleep(WATCH_EVERY)
 
 
@@ -2483,6 +2487,9 @@ def _deliver_packetup(invoice_id, product, info, resume=None):
                 f"Отправьте покупателю вручную:\n" + "\n".join(codes))
         return
     _set_status(invoice_id, status="done")
+    if product.get("activation_check") == "bypriceactivate":
+        # следим, когда покупатель активирует ключ, чтобы попросить подтвердить заказ (_activation_watch_once)
+        _set_status(invoice_id, watch_keys=codes, watch_since=time.time(), watch_last=time.time())
     partial = f"\n⚠️ Выдано {len(codes)} из {qty} — остальное PacketUP вернул на баланс." if len(codes) < qty else ""
     try:
         bal = packetup.balance().get("available")
@@ -2492,6 +2499,53 @@ def _deliver_packetup(invoice_id, product, info, resume=None):
     _notify(f"✅ Заказ {invoice_id} выдан автоматически: {title} — ключ с инструкцией отправлен покупателю "
             f"({', '.join(_mask(c) for c in codes)}).\nPacketUP HUB: {label}, заказ {data.get('number') or order_id}"
             f"{margin}{partial}{bal_line}")
+
+
+MSG_ACTIVATED = (
+    "✅ {title} зачислен на ваш аккаунт Epic Games{nick}!\n\n"
+    "Если всё в порядке — пожалуйста, подтвердите заказ и оставьте отзыв ⭐ Это очень помогает нам 🙏\n"
+    "🎁 За отзыв — промокод на следующую покупку: напишите менеджеру в чат \"ХОЧУ ПРОМО\".\n\n"
+    "Приятной игры! 💙"
+)
+ACT_CHECK_EVERY = 150       # сек между проверками одного заказа на сайте активации
+ACT_MAX_DAYS = 7
+
+
+def _activation_watch_once():
+    """Выданные ключи (Fortnite Crew): как только сайт активации пишет «начислено» — сообщение покупателю."""
+    import bypriceactivate
+    with _lock:
+        state = _load_state()
+    for inv, rec in state.items():
+        keys = rec.get("watch_keys")
+        if not keys or rec.get("activated"):
+            continue
+        if time.time() - float(rec.get("watch_since") or 0) > ACT_MAX_DAYS * 86400:
+            _set_status(inv, watch_keys=None)
+            continue
+        if time.time() - float(rec.get("watch_last") or 0) < ACT_CHECK_EVERY:
+            continue
+        _set_status(inv, watch_last=time.time())
+        results = [bypriceactivate.check_key(k) for k in keys]
+        bad = next((r for r in results if not r.get("ok")), None)
+        if bad:
+            fails = int(rec.get("watch_fails") or 0) + 1
+            _set_status(inv, watch_fails=fails)
+            if fails == 10:
+                _notify(f"⚠️ Заказ {inv}: не получается проверить статус ключа на bypriceactivate.pro "
+                        f"({bad.get('error')}). Сообщение «зачислено» покупателю само не придёт.")
+            continue
+        if rec.get("watch_fails"):
+            _set_status(inv, watch_fails=0)
+        if not all(r.get("done") for r in results):
+            continue
+        product = _config.get("ggsel_products", {}).get(rec.get("config_key") or rec.get("product_id", "")) or {}
+        nick = next((r.get("nick") for r in results if r.get("nick")), None)
+        title = product.get("activated_title") or product.get("title", "Заказ")
+        _send_chat(inv, MSG_ACTIVATED.format(title=title, nick=f" ({nick})" if nick else ""))
+        _set_status(inv, activated=True, watch_keys=None, activated_at=time.time())
+        _notify(f"🎮 Заказ {inv}: покупатель активировал ключ — {title} зачислен"
+                + (f" (ник {nick})" if nick else "") + ". Отправил просьбу подтвердить заказ и оставить отзыв.")
 
 
 def _pup_startup_report():

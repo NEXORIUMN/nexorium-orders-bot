@@ -1,0 +1,134 @@
+"""
+Проверка статуса ключа на bypriceactivate.pro (страница «Проверка кода»), без активации.
+
+Страница отправляет форму POST /query/lookup и возвращает HTML с результатом:
+«Fortnite Crew · Готово · Покупка начислена на Epic Games аккаунт · Ник игрока …».
+Название поля формы бот узнаёт сам: сервер на неверное поле отвечает 422 со списком нужных полей.
+"""
+
+import html as html_lib
+import json
+import re
+
+BASE = "https://bypriceactivate.pro"
+LOOKUP = BASE + "/query/lookup"
+CANDIDATE_FIELDS = ["codes", "code", "keys", "key", "activation_codes", "query"]
+UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+_state = {"field": None}
+
+
+def _post(data):
+    headers = {"Referer": BASE + "/query", "Origin": BASE,
+               "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8"}
+    try:
+        from curl_cffi import requests as creq   # как настоящий Chrome (на случай защиты от ботов)
+        return creq.post(LOOKUP, data=data, headers=headers, impersonate="chrome", timeout=30)
+    except ImportError:
+        import requests
+        return requests.post(LOOKUP, data=data, headers={**headers, "User-Agent": UA}, timeout=30)
+
+
+def _required_fields(resp):
+    """Из ответа 422 сервера: какие поля формы он ждёт."""
+    try:
+        detail = resp.json().get("detail")
+    except Exception:
+        return []
+    names = []
+    for item in detail if isinstance(detail, list) else []:
+        loc = item.get("loc") if isinstance(item, dict) else None
+        if isinstance(loc, list) and loc and str(loc[-1]) not in names and str(loc[-1]) != "body":
+            names.append(str(loc[-1]))
+    return names
+
+
+def _text(page):
+    page = re.sub(r"(?is)<(script|style|noscript)\b.*?</\1>", " ", page)
+    page = re.sub(r"(?s)<[^>]+>", "\n", page)
+    page = html_lib.unescape(page)
+    lines = [re.sub(r"\s+", " ", ln).strip() for ln in page.split("\n")]
+    return "\n".join(ln for ln in lines if ln)
+
+
+def parse(page, key):
+    """HTML результата -> {done, status, nick, snippet}."""
+    text = _text(page)
+    low = text.lower()
+    pos = low.find(key.lower())
+    # блок результата: от начала карточки результата до ника/кнопки «Открыть заявку»
+    start = max(0, low.rfind("проверить другой код", 0, pos if pos >= 0 else len(low)))
+    block = text[start:start + 600] if start else text[:600]
+    lines = block.split("\n")
+    # карточка: [товар, статус, описание, «Активационный код», КЛЮЧ, …]
+    status, desc = "", ""
+    label = next((i for i, ln in enumerate(lines) if ln.lower().startswith("активационный код")), None)
+    if label is not None:
+        before = [ln for ln in lines[max(0, label - 3):label]]
+        if len(before) == 3:
+            status, desc = before[1], before[2]
+        elif len(before) == 2:
+            status, desc = before[0], before[1]
+        elif before:
+            status = before[0]
+    nick = None
+    m = re.search(r"Ник игрока\s*\n\s*([^\n]{1,40})", block)
+    if m:
+        nick = m.group(1).strip()
+    card = f"{status} {desc}".lower()
+    done = ("начислен" in card or status.lower() in ("готово", "выполнено", "активирован", "активировано")) \
+        and "не начислен" not in card and "не активирован" not in card
+    snippet = " · ".join(ln for ln in (status, desc) if ln)[:300] or " · ".join(lines[:8])[:300]
+    return {"done": bool(done), "status": status, "desc": desc, "nick": nick, "snippet": snippet,
+            "key_found": pos >= 0}
+
+
+def check_key(key):
+    """
+    -> {"ok": True, "done": bool, "status": str, "nick": str|None, "snippet": str, "field": str}
+       или {"ok": False, "error": str}
+    """
+    key = str(key or "").strip()
+    if not key:
+        return {"ok": False, "error": "пустой ключ"}
+    fields = [_state["field"]] if _state["field"] else list(CANDIDATE_FIELDS)
+    tried = set()
+    last_err = "нет ответа"
+    while fields:
+        field = fields.pop(0)
+        if not field or field in tried:
+            continue
+        tried.add(field)
+        try:
+            resp = _post({field: key})
+        except Exception as e:
+            return {"ok": False, "error": f"сайт не ответил: {str(e)[:150]}"}
+        if resp.status_code == 422:
+            need = [f for f in _required_fields(resp) if f not in tried]
+            fields = need + fields
+            last_err = f"422 (поле «{field}» не подошло)"
+            continue
+        if resp.status_code != 200:
+            last_err = f"HTTP {resp.status_code}: {resp.text[:150]}"
+            if resp.status_code in (403, 429, 503):
+                break
+            continue
+        body = resp.text or ""
+        ctype = str(resp.headers.get("content-type") or "")
+        if "json" in ctype:
+            # на случай, если сайт отдаёт JSON
+            try:
+                data = resp.json()
+            except Exception:
+                data = {}
+            text = json.dumps(data, ensure_ascii=False)
+            done = bool(re.search(r"\"(done|completed|activated|used)\"|начислен", text, re.I))
+            _state["field"] = field
+            return {"ok": True, "done": done, "status": text[:80], "nick": None, "snippet": text[:300], "field": field}
+        result = parse(body, key)
+        if not result["key_found"] and not result["status"]:
+            last_err = f"поле «{field}»: в ответе нет результата по ключу"
+            continue
+        _state["field"] = field
+        return {"ok": True, "field": field, **result}
+    return {"ok": False, "error": last_err}

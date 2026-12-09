@@ -61,6 +61,7 @@ COMMANDS_PRODUCT = ("product", "карточка")
 COMMANDS_CODE = ("code", "код")
 COMMANDS_CHAT = ("chat", "чат")
 COMMANDS_PUP = ("pup", "packetup")
+COMMANDS_FNCHECK = ("fncheck", "keycheck")
 
 
 def _chat_text(inv):
@@ -812,7 +813,8 @@ HELP = (
     "/product 105388305 — карточка GGSel: опции, варианты и проверка автовыдачи\n"
     "/code 12345678 — выдать код (PSN и т.п.), не дожидаясь ответа покупателя «Готов»\n"
     "/chat 12345678 — что бот видит в чате заказа и статус автовыдачи\n"
-    "/pup fortnite crew — поиск в каталоге PacketUP HUB, без покупки"
+    "/pup fortnite crew — поиск в каталоге PacketUP HUB, без покупки\n"
+    "/fncheck FNCREW-XXXX-XXXX-XXXX — статус ключа на bypriceactivate.pro (зачислен или нет)"
 )
 
 
@@ -873,7 +875,7 @@ def _handle_message(msg):
     chat, user = msg.get("chat") or {}, msg.get("from")
     known = (cmd in COMMANDS_PENDING or cmd in COMMANDS_ORDER or cmd in COMMANDS_FRAGMENT
              or cmd in COMMANDS_STARS or cmd in COMMANDS_EPIN or cmd in COMMANDS_PRODUCT
-             or cmd in COMMANDS_CODE or cmd in COMMANDS_CHAT or cmd in COMMANDS_PUP
+             or cmd in COMMANDS_CODE or cmd in COMMANDS_CHAT or cmd in COMMANDS_PUP or cmd in COMMANDS_FNCHECK
              or cmd in ("start", "help"))
     if not known:
         return
@@ -893,6 +895,28 @@ def _handle_message(msg):
         raw_mode = bool(re.search(r"\b(raw|все|full)\b", args.lower()))
         for inv in invs:
             _send(chat_id, _order_text(inv, raw_mode), reply_to=msg.get("message_id"))
+        return
+    if cmd in COMMANDS_FNCHECK:
+        key = args.strip().split()[0] if args.strip() else ""
+        if not key:
+            _send(chat_id, "Напишите ключ: /fncheck FNCREW-XXXX-XXXX-XXXX", reply_to=msg.get("message_id"))
+            return
+
+        def work_fn():
+            import bypriceactivate
+            try:
+                r = bypriceactivate.check_key(key)
+                if r.get("ok"):
+                    text = (f"🔑 {key}: {'✅ зачислено' if r.get('done') else '⏳ ещё не зачислено'}\n"
+                            f"Статус на сайте: {r.get('snippet') or '—'}"
+                            + (f"\nНик игрока: {r['nick']}" if r.get("nick") else "")
+                            + f"\n(поле формы: {r.get('field')})")
+                else:
+                    text = f"❌ Не удалось проверить {key}: {r.get('error')}"
+            except Exception as e:
+                text = f"❌ /fncheck: ошибка {_hide(e)[:200]}"
+            _send(chat_id, html.escape(text)[:4000], reply_to=msg.get("message_id"))
+        threading.Thread(target=work_fn, daemon=True).start()
         return
     if cmd in COMMANDS_PUP:
         def work_pup():

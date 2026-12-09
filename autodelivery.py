@@ -2003,6 +2003,11 @@ def confirm_voucher(invoice_id, why="подтверждено вручную"):
     """Покупатель готов (или менеджер скомандовал /code): покупаем и отправляем код. -> текст для ответа."""
     invoice_id = str(invoice_id)
     with _lock:
+        rec0 = dict(_load_state().get(invoice_id) or {})
+    if rec0.get("status") in ("manual", "error") and rec0.get("buy_started") \
+            and "код не пришёл" in str(rec0.get("error") or ""):
+        return _voucher_resend(invoice_id, rec0)
+    with _lock:
         state = _load_state()
         rec = state.get(invoice_id)
         status = rec.get("status") if rec else None
@@ -2021,6 +2026,47 @@ def confirm_voucher(invoice_id, why="подтверждено вручную"):
     _notify(f"▶️ Заказ {invoice_id}: {why} — покупаю и отправляю код.")
     threading.Thread(target=_deliver_safe, args=(invoice_id, product, None, dict(rec)), daemon=True).start()
     return f"⏳ Заказ {invoice_id}: покупаю код и отправляю покупателю. Итог придёт сюда."
+
+
+def _voucher_resend(invoice_id, rec):
+    """Код уже куплен, но бот не узнал его в ответе: перечитать заказы EpinBy (без новой покупки) и отправить."""
+    product = _config.get("ggsel_products", {}).get(rec.get("config_key") or rec.get("product_id", "")) or {}
+    ids = [str(x) for x in rec.get("ep_orders") or []] or re.findall(r"EpinBy #(\d+)", str(rec.get("error") or ""))
+    if not ids:
+        return f"Заказ {invoice_id}: не знаю номер заказа EpinBy — возьмите код в кабинете EpinBy."
+    codes, raws = [], []
+    for oid in ids:
+        try:
+            data = epinby_get(f"/order/{oid}") or {}
+        except Exception as e:
+            return f"EpinBy не ответил про заказ #{oid}: {_hide(e)[:150]}. Попробуйте позже."
+        if str(data.get("status") or "").upper() not in EP_DONE:
+            return f"У EpinBy заказ #{oid} в статусе {data.get('status')} — код не выдан."
+        got = _voucher_codes(data)
+        codes += got
+        if not got:
+            raws.append(f"#{oid}: {_voucher_raw(data)}")
+    need = len(rec.get("plan") or []) or len(ids)
+    if raws or len(codes) < need:
+        return (f"Заказ {invoice_id}: код в ответе EpinBy всё ещё не распознан — отправьте вручную.\n"
+                + "\n".join(raws))
+    total = rec.get("amount")
+    block = _voucher_codes_block(codes)
+    if product.get("confirm_before_code"):
+        block += "\n\n" + VOUCHER_RECORDING_NOTE
+    text = MSG_VOUCHER.format(title=_voucher_title(product, total), codes=block,
+                              howto=product.get("howto") or VOUCHER_HOWTO)
+    fn = _hooks.get("send_chat")
+    try:
+        if not fn:
+            raise RuntimeError("отправка в чат не настроена")
+        fn(invoice_id, text)
+    except Exception as e:
+        return f"Заказ {invoice_id}: код найден, но в чат не отправился ({_hide(e)[:120]}). Коды: " + ", ".join(codes)
+    _set_status(invoice_id, status="done", error=None)
+    _notify(f"✅ Заказ {invoice_id}: код дослан покупателю ({', '.join(_mask(c) for c in codes)}), "
+            f"EpinBy #{', #'.join(ids)}, без новой покупки.")
+    return f"✅ Заказ {invoice_id}: код найден в заказе EpinBy и отправлен покупателю."
 
 
 def _voucher_codes_block(codes):
@@ -2126,26 +2172,37 @@ def _voucher_plan(total, by_value, max_codes, penalty=VOUCHER_CODE_PENALTY):
     return sorted(best[total][1], reverse=True) if total in best else None
 
 
+_CODE_IN_TEXT = re.compile(r"(?<![A-Za-z0-9-])[A-Za-z0-9]{3,6}(?:-[A-Za-z0-9]{3,6}){2,5}(?![A-Za-z0-9-])")
+
+
 def _voucher_codes(data):
-    """Коды из ответа EpinBy по заказу (поля delivery / codes / vouchers / pins …)."""
-    keys = {"delivery", "codes", "code", "vouchers", "voucher", "voucher_codes", "pins", "pin",
-            "serials", "serial", "keys", "key", "items", "cards", "card", "value", "secret"}
-    skip = {"status", "order_id", "id", "product", "product_id", "name", "title", "player", "price", "amount",
-            "currency", "callback_url", "callback_mode", "message", "type", "kind", "format", "note", "notes",
-            "description", "instruction", "instructions", "game", "category", "region", "error", "qty", "quantity"}
+    """Коды из ответа EpinBy по заказу (delivery / redeem_code_results / codes / pins …)."""
+    keys = {"delivery", "codes", "code", "vouchers", "voucher", "voucher_codes", "pins", "pin", "pin_code",
+            "serials", "serial", "keys", "key", "items", "cards", "card", "card_number", "value", "secret",
+            "redeem_code_results", "redeem_codes", "redeem_code", "results", "result", "data", "content", "text",
+            "manual_redeem_message"}
+    skip = {"status", "order_id", "client_order_id", "id", "product", "product_id", "product_name", "name", "title",
+            "player", "player_id", "player_name", "server_id", "price", "amount", "currency", "callback_url",
+            "callback_mode", "message", "type", "kind", "format", "note", "notes", "description", "instruction",
+            "instructions", "game", "category", "region", "error", "qty", "quantity", "fulfilled_qty",
+            "refunded_qty", "manual_redeem_required"}
     found = []
 
     def looks_like_code(v):
         # PSN и подобные: буквы/цифры с дефисами, без пробелов-фраз, дат, ссылок и почты
-        return (6 <= len(v) <= 120 and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9\-_ ]*[A-Za-z0-9]", v)
+        return (6 <= len(v) <= 80 and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9\-_ ]*[A-Za-z0-9]", v)
                 and (re.search(r"\d", v) or "-" in v) and v.count(" ") <= 3
                 and v.upper() not in EP_DONE | EP_FAILED)
 
     def take(value, inside):
         if isinstance(value, str):
-            v = value.strip()
-            if inside and looks_like_code(v):
+            if not inside:
+                return
+            v = value.strip().strip(".,;:!").strip()          # «B7T3-F8KK-NDLR .» -> «B7T3-F8KK-NDLR»
+            if looks_like_code(v):
                 found.append(v)
+            else:
+                found.extend(_CODE_IN_TEXT.findall(value))   # код внутри текста: «Ваш код: XXXX-XXXX-XXXX»
         elif isinstance(value, list):
             for x in value:
                 take(x, inside)
@@ -2163,6 +2220,14 @@ def _voucher_codes(data):
             seen.add(code)
             out.append(code)
     return out
+
+
+def _voucher_raw(data):
+    """Поля ответа EpinBy, где может лежать код, — как есть (для ручной выдачи и разбора)."""
+    data = data if isinstance(data, dict) else {}
+    parts = {k: data.get(k) for k in ("delivery", "redeem_code_results", "manual_redeem_required",
+                                      "manual_redeem_message", "message") if data.get(k) not in (None, "", [], {})}
+    return json.dumps(parts, ensure_ascii=False)[:900] if parts else "пусто"
 
 
 def _mask(code):
@@ -2299,15 +2364,17 @@ def _deliver_voucher(invoice_id, product, info, resume=None):
             return
         got_codes = _voucher_codes(last["data"])
         if not got_codes:
-            _set_status(invoice_id, status="manual", error=f"EpinBy #{order_id}: код не пришёл в API")
-            fields = ", ".join(sorted(map(str, (last["data"] or {}).keys())))[:300]
+            _set_status(invoice_id, status="manual", error=f"EpinBy #{order_id}: код не пришёл в API",
+                        ep_orders=done_orders + [str(order_id)])
             got = f"\nУже получены коды: {', '.join(codes)}" if codes else ""
             _notify(f"❗ Заказ {invoice_id}: {title} {total} — EpinBy выполнил заказ #{order_id} (код {value}), "
-                    f"но сам код через API не пришёл. Возьмите его в кабинете EpinBy и отправьте покупателю.{got}\n"
-                    f"Поля ответа: {fields}")
+                    f"но бот не узнал код в ответе. Возьмите его в кабинете EpinBy и отправьте покупателю "
+                    f"(или /code {invoice_id} — бот перечитает заказ без новой покупки).{got}\n"
+                    f"Ответ EpinBy: {_voucher_raw(last['data'])}")
             return
         codes += got_codes
         done_orders.append(str(order_id))
+        _set_status(invoice_id, ep_orders=list(done_orders))
 
     codes_block = _voucher_codes_block(codes)
     if confirm_first:

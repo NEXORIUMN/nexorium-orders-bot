@@ -62,6 +62,7 @@ COMMANDS_CODE = ("code", "код")
 COMMANDS_CHAT = ("chat", "чат")
 COMMANDS_PUP = ("pup", "packetup")
 COMMANDS_FNCHECK = ("fncheck", "keycheck")
+COMMANDS_EPORDER = ("epinorder", "eporder")
 
 
 def _chat_text(inv):
@@ -811,10 +812,11 @@ HELP = (
     "/stars 12345678 — выдать звёзды по заказу через Fragment, если автовыдача не прошла (с оплатой!)\n"
     "/epin playstation turkey — поиск товаров в каталоге EpinBy (коды и пополнения), без покупки\n"
     "/product 105388305 — карточка GGSel: опции, варианты и проверка автовыдачи\n"
-    "/code 12345678 — выдать код (PSN и т.п.), не дожидаясь ответа покупателя «Готов»\n"
+    "/code 12345678 — выдать код (PSN и т.п.), не дожидаясь «Готов»; если код уже куплен, но не распознан — дослать его\n"
     "/chat 12345678 — что бот видит в чате заказа и статус автовыдачи\n"
     "/pup fortnite crew — поиск в каталоге PacketUP HUB, без покупки\n"
-    "/fncheck FNCREW-XXXX-XXXX-XXXX — статус ключа на bypriceactivate.pro (зачислен или нет)"
+    "/fncheck FNCREW-XXXX-XXXX-XXXX — статус ключа на bypriceactivate.pro (зачислен или нет)\n"
+    "/epinorder 145018 — заказ EpinBy: статус и что бот видит в поле с кодом"
 )
 
 
@@ -876,6 +878,7 @@ def _handle_message(msg):
     known = (cmd in COMMANDS_PENDING or cmd in COMMANDS_ORDER or cmd in COMMANDS_FRAGMENT
              or cmd in COMMANDS_STARS or cmd in COMMANDS_EPIN or cmd in COMMANDS_PRODUCT
              or cmd in COMMANDS_CODE or cmd in COMMANDS_CHAT or cmd in COMMANDS_PUP or cmd in COMMANDS_FNCHECK
+             or cmd in COMMANDS_EPORDER
              or cmd in ("start", "help"))
     if not known:
         return
@@ -895,6 +898,25 @@ def _handle_message(msg):
         raw_mode = bool(re.search(r"\b(raw|все|full)\b", args.lower()))
         for inv in invs:
             _send(chat_id, _order_text(inv, raw_mode), reply_to=msg.get("message_id"))
+        return
+    if cmd in COMMANDS_EPORDER:
+        oid = re.sub(r"\D", "", args)
+        if not oid:
+            _send(chat_id, "Напишите номер заказа EpinBy: /epinorder 145018", reply_to=msg.get("message_id"))
+            return
+
+        def work_ep():
+            import autodelivery
+            try:
+                data = autodelivery.epinby_get(f"/order/{oid}") or {}
+                codes = autodelivery._voucher_codes(data)
+                text = (f"🧾 EpinBy #{oid}: статус {data.get('status')}, {data.get('product_name') or ''}\n"
+                        f"Бот видит коды: {', '.join(codes) if codes else 'нет'}\n"
+                        f"Поля с кодом: {autodelivery._voucher_raw(data)}")
+            except Exception as e:
+                text = f"❌ /epinorder: ошибка {_hide(e)[:200]}"
+            _send(chat_id, html.escape(text)[:4000], reply_to=msg.get("message_id"))
+        threading.Thread(target=work_ep, daemon=True).start()
         return
     if cmd in COMMANDS_FNCHECK:
         key = args.strip().split()[0] if args.strip() else ""

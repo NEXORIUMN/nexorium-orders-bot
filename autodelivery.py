@@ -1861,14 +1861,31 @@ def _deliver_single(invoice_id, product, info, resume=None):
 # ---------------------------------------------------------------- коды (ваучеры) EpinBy: PSN Турция и т.п.
 
 MSG_VOUCHER = (
-    "Здравствуйте! Ваш заказ готов.\n\n"
-    "{title}:\n{codes}\n\n"
+    "Здравствуйте! Ваш заказ готов 🎉\n\n"
+    "🎁 {title}\n"
+    "{codes}\n\n"
     "{howto}\n\n"
-    "Спасибо за покупку! Если всё прошло отлично — будем благодарны за ⭐ отзыв. "
-    "За отзыв — промокод на следующую покупку: напишите менеджеру в чат \"ХОЧУ ПРОМО\"."
+    "Спасибо за покупку! Если всё прошло отлично — будем благодарны за ⭐ отзыв.\n"
+    "🎁 За отзыв — промокод на следующую покупку со скидкой: напишите менеджеру в чат \"ХОЧУ ПРОМО\"."
 )
-VOUCHER_HOWTO = ("Как активировать: PlayStation Store → иконка профиля / «…» → «Активировать код», "
-                 "введите код. Код работает только на аккаунте PSN региона Турция.")
+VOUCHER_HOWTO = (
+    "Как активировать:\n"
+    "▪️ PS5: PlayStation Store → «…» (три точки вверху) → «Активировать код» → введите код.\n"
+    "▪️ PS4: PlayStation Store → «Активировать коды» (внизу меню слева).\n"
+    "▪️ С компьютера или телефона: store.playstation.com → войдите в аккаунт → значок профиля → "
+    "«Активировать коды».\n\n"
+    "❗ Важно:\n"
+    "• Код работает только на аккаунте PSN региона Турция.\n"
+    "• Сумма зачислится на кошелёк аккаунта в лирах (TRY).\n"
+    "• Если код не активируется — напишите сюда в чат, менеджер поможет. Пожалуйста, не открывайте спор."
+)
+
+
+def _voucher_codes_block(codes):
+    if len(codes) == 1:
+        return f"Ваш код:\n{codes[0]}"
+    lines = "\n".join(f"{i}) {c}" for i, c in enumerate(codes, 1))
+    return f"Ваши коды ({len(codes)} шт. — активируйте все по очереди, суммы сложатся):\n{lines}"
 _TL_RE = re.compile(r"(\d[\d\s.,]*)\s*(?:tl|try|лир|₺|турецк)", re.I)
 
 
@@ -2106,8 +2123,9 @@ def _deliver_voucher(invoice_id, product, info, resume=None):
         codes += got_codes
         done_orders.append(str(order_id))
 
-    text = MSG_VOUCHER.format(title=f"{title} {total} TL" if product.get("unit_tl", True) else f"{title} {total}",
-                              codes="\n".join(codes), howto=product.get("howto") or VOUCHER_HOWTO)
+    text = MSG_VOUCHER.format(title=f"{product.get('card_name') or 'Подарочная карта ' + title} — "
+                                    f"{total} {product.get('unit', 'TRY')}",
+                              codes=_voucher_codes_block(codes), howto=product.get("howto") or VOUCHER_HOWTO)
     fn = _hooks.get("send_chat")
     try:
         if not fn:

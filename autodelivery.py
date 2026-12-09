@@ -2174,12 +2174,21 @@ def _deliver_voucher(invoice_id, product, info, resume=None):
     cost = sum(float(it.get("price") or 0) for it in picks)
     listing = " + ".join(f"«{it.get('name')}» ${float(it.get('price') or 0):.2f}" for it in picks)
 
-    if paid_usd and cost > paid_usd * float(product.get("max_cost_share", 1.0)):
+    # номиналы, которые продаются в минус намеренно (цена ниже рынка): cost_share_by_value {"250": 2.0} —
+    # выдавать, пока себестоимость не больше 2× выплаты (страховка от ошибки цены у поставщика)
+    share = float(product.get("max_cost_share", 1.0))
+    share = float((product.get("cost_share_by_value") or {}).get(str(total), share))
+    if paid_usd and cost > paid_usd * share:
         _set_status(invoice_id, status="manual", error="себестоимость выше оплаты")
         _notify(f"❗ Заказ {invoice_id}: {title} {total} — коды стоят ${cost:.2f} в EpinBy, а наша {paid_kind} "
-                f"≈ ${paid_usd:.2f}. Не покупаю (был бы минус), выдайте вручную.")
+                f"≈ ${paid_usd:.2f}. Не покупаю (был бы минус больше допустимого), выдайте вручную.")
         return
-    margin = f"\nНаша {paid_kind} ≈ ${paid_usd:.2f}, прибыль ≈ ${paid_usd - cost:.2f}" if paid_usd else ""
+    if paid_usd:
+        diff = paid_usd - cost
+        margin = (f"\nНаша {paid_kind} ≈ ${paid_usd:.2f}, " +
+                  (f"прибыль ≈ ${diff:.2f}" if diff >= 0 else f"убыток ≈ ${-diff:.2f} (номинал {total} в минус намеренно)"))
+    else:
+        margin = ""
 
     confirm_first = bool(product.get("confirm_before_code"))
     if dry:

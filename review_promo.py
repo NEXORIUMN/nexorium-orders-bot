@@ -26,7 +26,7 @@ DEFAULTS = {
     "discount_percent": 3,
     "activation_limit": 1,
     "min_score": 5,
-    "min_text": 2,          # минимум букв/цифр в тексте отзыва
+    "min_text": 0,          # минимум букв/цифр в тексте отзыва (0 — промокод и за отзыв без текста)
     "check_every": 180,     # сек между проверками отзывов
     "scan": 100,            # сколько последних заказов с оценкой 5 смотреть
     "max_per_cycle": 10,    # больше новых отзывов за раз — подозрительно (сбой), не рассылаем
@@ -39,7 +39,7 @@ MSG_PROMO = (
     "Будем рады видеть вас снова 💙"
 )
 PROMO_MARK = "@@PROMO@@"
-LINE_AUTO = ("🎁 За отзыв на 5⭐ с парой слов о покупке — промокод на скидку {discount}% на следующую покупку. "
+LINE_AUTO = ("🎁 За отзыв на 5⭐ — промокод на скидку {discount}% на следующую покупку. "
              "Он придёт в этот чат автоматически.")
 LINE_MANUAL = ("🎁 За отзыв — промокод на скидку {discount}% на следующую покупку: оставьте отзыв и напишите "
                "менеджеру в чат «ХОЧУ ПРОМО».")
@@ -57,6 +57,15 @@ def setup(notify, send_chat, config=None):
     _cfg.clear()
     _cfg.update(DEFAULTS)
     _cfg.update(config or {})
+    # жёсткие пределы: не больше 3% и ровно 1 активация на код, что бы ни стояло в настройках
+    try:
+        disc = float(_cfg.get("discount_percent") or 0)
+    except (TypeError, ValueError):
+        disc = 0
+    if not 0 < disc <= cab.MAX_PROMO_DISCOUNT:
+        disc = cab.MAX_PROMO_DISCOUNT
+    _cfg["discount_percent"] = int(disc) if disc == int(disc) else disc
+    _cfg["activation_limit"] = cab.MAX_PROMO_ACTIVATIONS
     if not _cfg.get("enabled"):
         print("Промокоды за отзывы выключены (products.json → review_promo.enabled).")
         return
@@ -175,6 +184,8 @@ def once():
             return
         done = dict(state["done"])
         pending = dict(state["pending"])
+    if int(_cfg.get("min_text") or 0) <= 0:   # отзывы без текста тоже получают промокод
+        done = {k: v for k, v in done.items() if (v or {}).get("skip") != "отзыв без текста"}
     new = [o for o in items
            if str(o.get("number") or o.get("id")) not in done
            and int(o.get("review_score") or 0) >= int(_cfg["min_score"])
@@ -203,6 +214,39 @@ def once():
         except Exception as e:
             _status["last_error"] = f"заказ {num}: {cab._hide(e)[:150]}"
             print("Промокоды за отзывы:", _status["last_error"])
+            _fail(num, e)
+
+
+FAIL_LIMIT = 3
+
+
+def _fail(num, e):
+    """Промокод по заказу не выдался: сообщить в группу; после FAIL_LIMIT попыток — бросить, выдать вручную."""
+    err = cab._hide(e)[:200]
+    with _lock:
+        state = _load()
+        fails = state.setdefault("fails", {})
+        n = int(fails.get(num) or 0) + 1
+        pend = state["pending"].get(num) or {}
+        if n >= FAIL_LIMIT:
+            fails.pop(num, None)
+            state["pending"].pop(num, None)
+            rec = {"skip": "ошибка", "error": err, "ts": time.time()}
+            if pend.get("active"):
+                rec.update(code=pend["code"], promo_id=pend.get("id"), sent=False)
+            state["done"][num] = rec
+        else:
+            fails[num] = n
+        _save(state)
+    if n >= FAIL_LIMIT:
+        if pend.get("active"):
+            _notify(f"❗ Заказ {num}: промокод {pend['code']} создан, но покупателю не отправился ({err}). "
+                    f"Отправьте ему вручную.")
+        else:
+            _notify(f"❗ Заказ {num}: промокод за отзыв так и не выдан ({err}). Выдайте вручную: /promo {num}")
+    elif n == 1:
+        _notify(f"⚠️ Заказ {num}: промокод за отзыв не выдан ({err}). Повторю через "
+                f"{int(_cfg.get('check_every', 180)) // 60} мин.")
 
 
 def _handle(num, force=False, why=None):
@@ -220,7 +264,7 @@ def _handle(num, force=False, why=None):
         if not force:
             if score < int(_cfg["min_score"]):
                 return f"Заказ {num}: оценка {score or 'нет'} — промокод не положен."
-            if not _text_ok(text):
+            if int(_cfg.get("min_text") or 0) > 0 and not _text_ok(text):
                 with _lock:
                     state = _load()
                     state["done"][num] = {"skip": "отзыв без текста", "ts": time.time()}
@@ -233,38 +277,35 @@ def _handle(num, force=False, why=None):
             state["pending"][num] = pend
             _save(state)
     if not pend.get("active"):
-        data = cab.promo_activate(pend["id"])
-        if data.get("code") and data["code"] != pend["code"]:
-            raise cab.CabinetError(f"код промокода сменился ({pend['code']} → {data['code']}) — "
-                                   f"похоже, его одновременно правили в кабинете")
+        try:
+            data = cab.promo_activate(pend["id"], _cfg["discount_percent"], _cfg["activation_limit"])
+            if data.get("code") and data["code"] != pend["code"]:
+                off = cab.promo_deactivate(pend["id"])
+                raise cab.CabinetError(f"код промокода сменился ({pend['code']} → {data['code']}) — похоже, его "
+                                       f"одновременно правили в кабинете; " + ("бот его отключил" if off else
+                                                                             "отключите его в кабинете вручную"))
+        except cab.CabinetAuthError:
+            raise
+        except cab.CabinetError:
+            with _lock:             # этот черновик не годится — в следующий раз создаём заново
+                state = _load()
+                state["pending"].pop(num, None)
+                _save(state)
+            raise
         pend["active"] = True
         with _lock:
             state = _load()
             state["pending"][num] = pend
             _save(state)
     code, text = pend["code"], pend.get("text") if text is None else text
-    try:
-        _hooks["send_chat"](num, MSG_PROMO.format(code=code, discount=_cfg["discount_percent"]))
-    except Exception as e:
-        fails = int(pend.get("send_fails") or 0) + 1
-        pend["send_fails"] = fails
-        with _lock:
-            state = _load()
-            state["pending"][num] = pend
-            if fails >= 3:
-                state["pending"].pop(num, None)
-                state["done"][num] = {"code": code, "promo_id": pend["id"], "ts": time.time(), "sent": False}
-            _save(state)
-        if fails >= 3:
-            _notify(f"❗ Заказ {num}: промокод {code} создан, но в чат GGSel не отправился "
-                    f"({cab._hide(e)[:120]}). Отправьте покупателю вручную.")
-        raise
+    _hooks["send_chat"](num, MSG_PROMO.format(code=code, discount=_cfg["discount_percent"]))
     with _lock:
         state = _load()
         state["pending"].pop(num, None)
+        state.get("fails", {}).pop(num, None)
         state["done"][num] = {"code": code, "promo_id": pend["id"], "ts": time.time(), "text": _short(text, 200)}
         _save(state)
-    reason = why or (f"отзыв 5⭐ «{_short(text)}»" if text else "отзыв 5⭐")
+    reason = why or (f"отзыв 5⭐ «{_short(text)}»" if text else "отзыв 5⭐ без текста")
     _notify(f"🎁 Заказ {num}: {reason} — создан промокод {code} ({_cfg['discount_percent']}%, "
             f"{_cfg['activation_limit']} активация) и отправлен покупателю в чат.")
     return f"✅ Заказ {num}: промокод {code} создан и отправлен покупателю."

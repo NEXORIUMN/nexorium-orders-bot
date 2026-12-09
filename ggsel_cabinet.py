@@ -195,8 +195,32 @@ def order_detail(number):
     return item
 
 
+MAX_PROMO_DISCOUNT = 3      # % — больше бот не ставит ни при каких настройках
+MAX_PROMO_ACTIVATIONS = 1   # активаций на один код
+
+
+def promo_problems(data, discount_percent, activation_limit):
+    """Что в промокоде не так, как задумано (скидка, лимит, срок, товары). -> список причин."""
+    out = []
+    try:
+        disc = float(data.get("discount_percent"))
+    except (TypeError, ValueError):
+        disc = None
+    if disc is None or disc <= 0 or disc > MAX_PROMO_DISCOUNT or abs(disc - float(discount_percent)) > 1e-9:
+        out.append(f"скидка {data.get('discount_percent')}% вместо {discount_percent}%")
+    if data.get("activation_limit") != activation_limit:
+        out.append(f"лимит активаций {data.get('activation_limit')} вместо {activation_limit}")
+    if data.get("ends_at") not in (None, ""):
+        out.append(f"срок до {data.get('ends_at')}")
+    if data.get("applies_to_all_offers") is not True:
+        out.append("не ко всем товарам")
+    return out
+
+
 def promo_prepare(discount_percent, activation_limit, starts_at):
     """Шаг 1: черновик промокода с нашими настройками (ещё не активен). -> {"id", "code"}."""
+    if not 0 < float(discount_percent) <= MAX_PROMO_DISCOUNT or activation_limit != MAX_PROMO_ACTIVATIONS:
+        raise CabinetError(f"настройки промокода вне допустимого: {discount_percent}%, {activation_limit} активаций")
     draft = (_request("GET", "/promo_codes/draft", referer=PROMO_REFERER) or {}).get("data") or {}
     pid, code = draft.get("id"), draft.get("code")
     if not pid:
@@ -208,13 +232,33 @@ def promo_prepare(discount_percent, activation_limit, starts_at):
     body = {"promo_code": {"code": code, "discount_percent": str(discount_percent), "starts_at": starts_at,
                            "ends_at": None, "activation_limit": activation_limit, "applies_to_all_offers": True}}
     saved = (_request("PUT", f"/promo_codes/{pid}", body=body, referer=PROMO_REFERER) or {}).get("data") or {}
+    bad = promo_problems(saved, discount_percent, activation_limit)
+    if bad:   # черновик не активен — покупатель им воспользоваться не может
+        raise CabinetError(f"кабинет сохранил промокод не так: {', '.join(bad)} — не публикую")
     return {"id": pid, "code": saved.get("code") or code}
 
 
-def promo_activate(pid):
-    """Шаг 2: опубликовать промокод. -> данные промокода (status.slug == "active")."""
+def promo_deactivate(pid):
+    """Отключить промокод (если после публикации что-то не так). -> True, если получилось."""
+    for path in (f"/promo_codes/{pid}/deactivate", f"/promo_codes/{pid}/disable"):
+        try:
+            data = (_request("PATCH", path, referer=PROMO_REFERER) or {}).get("data") or {}
+        except CabinetError:
+            continue
+        if (data.get("status") or {}).get("slug") != "active":
+            return True
+    return False
+
+
+def promo_activate(pid, discount_percent, activation_limit):
+    """Шаг 2: опубликовать промокод и убедиться, что он ровно такой, как нужно. -> данные промокода."""
     data = (_request("PATCH", f"/promo_codes/{pid}/activate", referer=PROMO_REFERER) or {}).get("data") or {}
     slug = (data.get("status") or {}).get("slug")
     if slug != "active":
         raise CabinetError(f"промокод {pid} не активировался (статус {slug or '?'})")
+    bad = promo_problems(data, discount_percent, activation_limit)
+    if bad:
+        off = promo_deactivate(pid)
+        raise CabinetError(f"промокод {data.get('code')} опубликован не так: {', '.join(bad)} — "
+                           + ("бот его отключил" if off else "ОТКЛЮЧИТЕ ЕГО В КАБИНЕТЕ ВРУЧНУЮ"))
     return data

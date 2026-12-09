@@ -51,7 +51,7 @@ API_KEY = os.getenv("GGSEL_API_KEY", "").strip()
 TG_TOKEN = os.getenv("TG_TOKEN", "").strip()
 TG_CHAT_ID = os.getenv("TG_CHAT_ID", "").strip()
 
-CHECK_EVERY = int(os.getenv("CHECK_EVERY", "60"))  # секунд между проверками
+CHECK_EVERY = int(os.getenv("CHECK_EVERY", "15"))  # секунд между проверками новых заказов
 # Пауза после ошибки: растёт 1 → 2 → 4 → ... до 15 минут, чтобы не долбить GGSel
 BACKOFF_START = 60
 BACKOFF_MAX = 15 * 60
@@ -349,7 +349,8 @@ def main():
             delay = min(delay * 2, BACKOFF_MAX)
     print(f"GGSel: связь есть, получено продаж: {len(sales)}.")
 
-    if notify("✅ Бот заказов GGSel запущен, связь с GGSel есть. Жду новые заказы."):
+    if notify(f"✅ Бот заказов GGSel запущен, связь с GGSel есть. Жду новые заказы "
+              f"(проверяю каждые {CHECK_EVERY} сек)."):
         print("Telegram: сообщение о запуске отправлено.")
 
     autodelivery.setup(notify=notify, send_chat=send_chat, hide=hide, product_data=get_product_data,

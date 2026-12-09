@@ -2587,6 +2587,24 @@ def _send_voucher(invoice_id, product, total, codes):
     fn(invoice_id, text)
 
 
+def _voucher_warn(invoice_id, product, total):
+    """Предупреждение о видеозаписи в чат заказа. -> id точки отсчёта (ответы покупателя — после неё)."""
+    fn = _hooks.get("send_chat")
+    if not fn:
+        raise RuntimeError("отправка в чат не настроена")
+    fn(invoice_id, product.get("warn_text") or MSG_VOUCHER_WARN.format(
+        title=_voucher_title(product, total), store=product.get("store_name") or "PlayStation Store"))
+    try:
+        msgs = (_hooks.get("read_chat") or (lambda _i: []))(invoice_id) or []
+    except Exception:
+        msgs = []
+    ids = [m for m in msgs if str(m.get("id") or "").isdigit()]
+    own = [int(m["id"]) for m in ids if not _is_buyer(m)]
+    baseline = max(own) if own else max((int(m["id"]) for m in ids), default=0)
+    _set_status(invoice_id, warned_at=time.time(), baseline_id=baseline, seen_id=baseline, reminders=0)
+    return baseline
+
+
 def _deliver_voucher(invoice_id, product, info, resume=None):
     title = product.get("title", "Код")
     dry = _mix_dry(product)
@@ -2603,14 +2621,30 @@ def _deliver_voucher(invoice_id, product, info, resume=None):
             _set_status(invoice_id, status="manual", error="не разобран номинал")
             _notify(f"❗ Автовыдача, заказ {invoice_id} ({title}): {src}. Выдайте вручную.")
             return
-        paid_usd, paid_kind = _steam_paid_usd(info)
         plan, held = None, None
+    confirm_first = bool(product.get("confirm_before_code"))
+    # предупреждение о видеозаписи — сразу после покупки, ещё до проверок у поставщика
+    early = None
+    if confirm_first and not dry and not (resume and (resume.get("confirmed") or resume.get("warned_at"))):
+        try:
+            early = _voucher_warn(invoice_id, product, total)
+        except Exception as e:
+            _set_status(invoice_id, status="manual", error="предупреждение не отправилось")
+            _notify(f"❗ Заказ {invoice_id}: {title} {total} — не смог отправить покупателю предупреждение о "
+                    f"видеозаписи ({_hide(e)[:150]}). Код не покупал, выдайте вручную.")
+            return
+    elif resume and resume.get("warned_at") and not resume.get("confirmed"):
+        early = resume.get("baseline_id") or 0
+    warned = ("\nПокупателю уже ушло предупреждение о видеозаписи — после его «Готов» выдайте код вручную."
+              if early is not None else "")
+    if not resume:
+        paid_usd, paid_kind = _steam_paid_usd(info)
     try:
         by_value = _voucher_catalog(product)
     except Exception as e:
         _set_status(invoice_id, status="manual", error="каталог EpinBy не получен")
         _notify(f"❗ Заказ {invoice_id}: {title} — каталог кодов EpinBy не получен ({_hide(e)[:150]}). "
-                f"Выдайте вручную." + _balance_line())
+                f"Выдайте вручную." + warned + _balance_line())
         return
     if not plan:
         plan = _voucher_plan(total, by_value, max_codes)
@@ -2622,7 +2656,7 @@ def _deliver_voucher(invoice_id, product, info, resume=None):
             have = ", ".join(str(v) for v in sorted(by_value)) or "нет"
             _set_status(invoice_id, status="manual", error=f"нет номинала {total}")
             _notify(f"❗ Заказ {invoice_id}: {title} {total} — нет подходящих кодов в EpinBy "
-                    f"(в наличии номиналы: {have}). Выдайте вручную." + _balance_line())
+                    f"(в наличии номиналы: {have}). Выдайте вручную." + warned + _balance_line())
             return
         _set_status(invoice_id, status="new", amount=total, plan=plan, paid_usd=paid_usd, paid_kind=paid_kind)
 
@@ -2643,7 +2677,7 @@ def _deliver_voucher(invoice_id, product, info, resume=None):
     missing, picks, cost = priced(buy)
     if missing:
         _set_status(invoice_id, status="manual", error=f"нет номинала {missing}")
-        _notify(f"❗ Заказ {invoice_id}: {title} — коды {missing} закончились в EpinBy. Выдайте вручную.")
+        _notify(f"❗ Заказ {invoice_id}: {title} — коды {missing} закончились в EpinBy. Выдайте вручную." + warned)
         return
 
     def describe(held, picks, cost):
@@ -2667,12 +2701,12 @@ def _deliver_voucher(invoice_id, product, info, resume=None):
     if cap is not None and cost > float(cap):
         _set_status(invoice_id, status="manual", error="себестоимость выше предела")
         _notify(f"❗ Заказ {invoice_id}: {title} {total} — коды стоят ${cost:.2f} в EpinBy, а предел для этого "
-                f"номинала ${float(cap):.2f}. Не покупаю (похоже на ошибку цены), выдайте вручную.")
+                f"номинала ${float(cap):.2f}. Не покупаю (похоже на ошибку цены), выдайте вручную." + warned)
         return
     if cap is None and paid_usd and cost > paid_usd * share:
         _set_status(invoice_id, status="manual", error="себестоимость выше оплаты")
         _notify(f"❗ Заказ {invoice_id}: {title} {total} — коды стоят ${cost:.2f} в EpinBy, а наша {paid_kind} "
-                f"≈ ${paid_usd:.2f}. Не покупаю (был бы минус больше допустимого), выдайте вручную.")
+                f"≈ ${paid_usd:.2f}. Не покупаю (был бы минус больше допустимого), выдайте вручную." + warned)
         return
 
     def margin_text(held, cost):
@@ -2684,7 +2718,6 @@ def _deliver_voucher(invoice_id, product, info, resume=None):
                 (f"прибыль ≈ ${diff:.2f}{note}" if diff >= 0
                  else f"убыток ≈ ${-diff:.2f} (номинал {total} в минус намеренно)"))
 
-    confirm_first = bool(product.get("confirm_before_code"))
     if dry:
         _set_status(invoice_id, status="dry_run")
         flow = ("сначала отправил бы покупателю предупреждение о видеозаписи, после ответа «Готов» купил бы код"
@@ -2695,23 +2728,16 @@ def _deliver_voucher(invoice_id, product, info, resume=None):
         return
 
     if confirm_first and not (resume and resume.get("confirmed")):
-        # сначала предупреждение о видеозаписи; код — после ответа покупателя «Готов» (_buyer_watch_loop)
-        baseline = _chat_max_id(invoice_id)
-        fn = _hooks.get("send_chat")
-        try:
-            if not fn:
-                raise RuntimeError("отправка в чат не настроена")
-            fn(invoice_id, product.get("warn_text") or MSG_VOUCHER_WARN.format(
-                title=_voucher_title(product, total), store=product.get("store_name") or "PlayStation Store"))
-        except Exception as e:
-            _set_status(invoice_id, status="manual", error="предупреждение не отправилось")
-            _notify(f"❗ Заказ {invoice_id}: {title} {total} — не смог отправить покупателю предупреждение о "
-                    f"видеозаписи ({_hide(e)[:150]}). Код не покупал, выдайте вручную.")
-            return
-        # точка отсчёта — само предупреждение: всё, что покупатель напишет позже, имеет больший id
-        own = [int(m.get("id")) for m in (_hooks.get("read_chat") or (lambda _i: []))(invoice_id) or []
-               if str(m.get("id") or "").isdigit() and not _is_buyer(m)]
-        baseline = max(own) if own and max(own) > baseline else baseline
+        # предупреждение о видеозаписи уже у покупателя; код — после его ответа «Готов» (_buyer_watch_loop)
+        if early is None:
+            try:
+                early = _voucher_warn(invoice_id, product, total)
+            except Exception as e:
+                _set_status(invoice_id, status="manual", error="предупреждение не отправилось")
+                _notify(f"❗ Заказ {invoice_id}: {title} {total} — не смог отправить покупателю предупреждение о "
+                        f"видеозаписи ({_hide(e)[:150]}). Код не покупал, выдайте вручную.")
+                return
+        baseline = early
         _set_status(invoice_id, status="await_buyer", baseline_id=baseline, seen_id=baseline,
                     warned_at=time.time(), reminders=0)
         _notify(f"⏳ Заказ {invoice_id}: {title} {total} — покупателю отправлено предупреждение о видеозаписи, "

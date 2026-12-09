@@ -169,9 +169,9 @@ def load_config():
     return _config
 
 
-def setup(notify, send_chat, hide):
+def setup(notify, send_chat, hide, product_data=None):
     """Вызывается из main.py один раз при запуске."""
-    _hooks.update(notify=notify, send_chat=send_chat, hide=hide)
+    _hooks.update(notify=notify, send_chat=send_chat, hide=hide, product_data=product_data)
     if not ENABLED:
         print("Автовыдача выключена (AUTODELIVERY не равно on).")
         return
@@ -1872,6 +1872,13 @@ VOUCHER_HOWTO = ("Как активировать: PlayStation Store → ико�
 _TL_RE = re.compile(r"(\d[\d\s.,]*)\s*(?:tl|try|лир|₺|турецк)", re.I)
 
 
+def _plain_amount(text):
+    """«500 (+1000 RUB)» / «1 000» -> первое число до скобки (номинал без «TL»)."""
+    head = str(text or "").split("(")[0]
+    m = re.search(r"\d[\d\s]*", head)
+    return int(re.sub(r"\s", "", m.group(0))) if m else None
+
+
 def _voucher_amount(product, info):
     """Сколько лир (или единиц) нужно выдать. -> (сумма, откуда) или (None, причина)."""
     options = _options(info or {})
@@ -1880,6 +1887,10 @@ def _voucher_amount(product, info):
         val = _find_option(options, product["amount_option"])
         if val:
             texts.append(val)
+            if not _TL_RE.search(val):
+                n = _plain_amount(val)   # в поле номинала может быть просто «500»
+                if n and n >= int(product.get("min_amount", 50)):
+                    return n, f"«{val[:60]}»"
     texts += [v for _n, v in options]
     texts += [str((info or {}).get("_product_name") or "")]
     for text in texts:
@@ -2116,17 +2127,57 @@ def _voucher_startup_report():
     if not names:
         return None
     lines = []
-    for key, product in _config["ggsel_products"].items():
-        if key.startswith("_") or product.get("kind") != "epinby_voucher":
-            continue
+    keys = [k for k, v in _config["ggsel_products"].items()
+            if not k.startswith("_") and v.get("kind") == "epinby_voucher"]
+    if any(k.isdigit() for k in keys):
+        keys = [k for k in keys if k.isdigit()]   # запасные настройки «по названию» не показываем
+    for key in keys:
+        product = _config["ggsel_products"][key]
         mode = "🧪 тест" if _mix_dry(product) else "🟢 боевой"
         try:
             by_value = _voucher_catalog(product)
             have = ", ".join(f"{v} (${float(its[0].get('price') or 0):.2f})" for v, its in sorted(by_value.items()))
-            lines.append(f"🎟 {product.get('title', key)}: {mode}; коды в EpinBy: {have or 'нет в наличии'}")
+            lines.append(f"🎟 {product.get('title', key)}{' (карточка ' + key + ')' if key.isdigit() else ''}: "
+                         f"{mode}; коды в EpinBy: {have or 'нет в наличии'}")
+            if key.isdigit():
+                lines.append(voucher_card_check(key, product, by_value))
         except Exception as e:
             lines.append(f"🎟 {product.get('title', key)}: {mode}; каталог не получен ({_hide(e)[:80]})")
     return "\n".join(lines)
+
+
+def voucher_card_check(card_id, product, by_value=None):
+    """Каждый вариант номинала в карточке GGSel -> найдётся ли код в EpinBy и почём."""
+    fn = _hooks.get("product_data")
+    data = fn(card_id) if fn else None
+    if not data:
+        return f"   ⚠️ карточку {card_id} не удалось прочитать через API GGSel"
+    by_value = by_value if by_value is not None else _voucher_catalog(product)
+    rows = []
+    for opt in data.get("options") or []:
+        label = str(opt.get("label") or opt.get("name") or "")
+        variants = [v for v in opt.get("variants") or [] if str(v.get("visible", 1)) != "0"]
+        if not variants:
+            continue
+        is_amount = _option_name_match(label, product.get("amount_option", ""))
+        for v in variants:
+            text = str(v.get("text") or v.get("value") or "")
+            m = _TL_RE.search(text)
+            n = int(re.sub(r"\D", "", m.group(1).split(",")[0].split(".")[0])) if m else (
+                _plain_amount(text) if is_amount else None)
+            if not n:
+                continue
+            plan = _voucher_plan(n, by_value, int(product.get("max_codes", 5)))
+            if plan:
+                cost = sum(float(by_value[x][0].get("price") or 0) for x in plan)
+                parts = f" ({' + '.join(map(str, plan))})" if len(plan) > 1 else ""
+                rows.append(f"✅ {n}{parts} ${cost:.2f}")
+            else:
+                rows.append(f"❌ {n} — нет в EpinBy")
+    if not rows:
+        return (f"   ⚠️ в карточке {card_id} не нашёл вариантов с номиналом "
+                f"(опции: {[str(o.get('label') or o.get('name')) for o in data.get('options') or []]})")
+    return "   Номиналы карточки: " + ", ".join(rows)
 
 
 def _single_startup_report():

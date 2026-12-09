@@ -645,6 +645,22 @@
       "pack": "500+65",
       "item_option": "желаемый товар|товар"
     },
+    "105388305": {
+      "_comment": "Карточка «Пополнение PSN Турция» на GGSel — коды EpinBy, настройки как у psn_tr.",
+      "title": "PSN Турция",
+      "kind": "epinby_voucher",
+      "voucher_match": [
+        "psn|playstation",
+        "turkey|турц"
+      ],
+      "voucher_exclude": "plus|essential|extra|deluxe",
+      "voucher_regex": "(\\d[\\d\\s]*)\\s*(?:tl|try|₺)",
+      "amount_option": "номинал|сумма|лир|tl|try|пополн",
+      "dry_run_env": "VOUCHER_DRY_RUN",
+      "dry_run_default": "1",
+      "max_cost_share": 1.0,
+      "max_codes": 5
+    },
     "psn_tr": {
       "_comment": "Пополнение PSN Турция кодами EpinBy. Номинал — из опций заказа («500 TL»), сумму можно сложить из нескольких кодов (до max_codes). Карточка находится по названию (title_rules); номер карточки можно добавить ключом с этими же настройками.",
       "title": "PSN Турция",

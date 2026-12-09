@@ -57,6 +57,32 @@ COMMANDS_ORDER = ("order", "заказ")
 COMMANDS_FRAGMENT = ("fragment", "фрагмент")
 COMMANDS_STARS = ("stars", "звезды", "звёзды")
 COMMANDS_EPIN = ("epin", "епин")
+COMMANDS_PRODUCT = ("product", "карточка")
+
+
+def _product_text(card_id):
+    """Карточка GGSel: название, опции и варианты; для карточек с кодами — проверка номиналов в EpinBy."""
+    import autodelivery
+    fn = autodelivery._hooks.get("product_data")
+    data = fn(card_id) if fn else None
+    if not data:
+        return f"❗ Карточку {card_id} не удалось прочитать через API GGSel."
+    lines = [f"🗂 Карточка {card_id}: {data.get('name')}", f"Цена: {data.get('price')} {data.get('currency') or ''}"]
+    for opt in data.get("options") or []:
+        label = opt.get("label") or opt.get("name")
+        variants = [str(v.get("text") or v.get("value")) for v in opt.get("variants") or []
+                    if str(v.get("visible", 1)) != "0"]
+        lines.append(f"• {label} ({opt.get('type')})" + (": " + " / ".join(variants) if variants else ""))
+    if not data.get("options"):
+        lines.append("Опций нет.")
+    cfg = (autodelivery._config or {}).get("ggsel_products", {}).get(str(card_id))
+    if cfg and cfg.get("kind") == "epinby_voucher":
+        lines.append(autodelivery.voucher_card_check(str(card_id), cfg).strip())
+    elif cfg:
+        lines.append(f"Автовыдача: {cfg.get('title')} ({cfg.get('kind')})")
+    else:
+        lines.append("Автовыдача для этой карточки не настроена.")
+    return "\n".join(lines)
 
 _h = {}                    # функции из main.py
 _file_lock = threading.Lock()
@@ -753,7 +779,8 @@ HELP = (
     "/fragment — проверить Fragment: кошелёк, баланс, вход\n"
     "/fragment @username 50 — тест покупки звёзд без оплаты (счёт создаётся, но не оплачивается)\n"
     "/stars 12345678 — выдать звёзды по заказу через Fragment, если автовыдача не прошла (с оплатой!)\n"
-    "/epin playstation turkey — поиск товаров в каталоге EpinBy (коды и пополнения), без покупки"
+    "/epin playstation turkey — поиск товаров в каталоге EpinBy (коды и пополнения), без покупки\n"
+    "/product 105388305 — карточка GGSel: опции, варианты и проверка автовыдачи"
 )
 
 
@@ -813,7 +840,8 @@ def _handle_message(msg):
     cmd = cmd.lower()
     chat, user = msg.get("chat") or {}, msg.get("from")
     known = (cmd in COMMANDS_PENDING or cmd in COMMANDS_ORDER or cmd in COMMANDS_FRAGMENT
-             or cmd in COMMANDS_STARS or cmd in COMMANDS_EPIN or cmd in ("start", "help"))
+             or cmd in COMMANDS_STARS or cmd in COMMANDS_EPIN or cmd in COMMANDS_PRODUCT
+             or cmd in ("start", "help"))
     if not known:
         return
     if not _allowed(chat, user):
@@ -832,6 +860,20 @@ def _handle_message(msg):
         raw_mode = bool(re.search(r"\b(raw|все|full)\b", args.lower()))
         for inv in invs:
             _send(chat_id, _order_text(inv, raw_mode), reply_to=msg.get("message_id"))
+        return
+    if cmd in COMMANDS_PRODUCT:
+        card = re.sub(r"\D", "", args)
+        if not card:
+            _send(chat_id, "Напишите номер карточки: /product 105388305", reply_to=msg.get("message_id"))
+            return
+
+        def work_product():
+            try:
+                text = _product_text(card)
+            except Exception as e:
+                text = f"❌ /product: ошибка {_hide(e)[:200]}"
+            _send(chat_id, html.escape(text)[:4000], reply_to=msg.get("message_id"))
+        threading.Thread(target=work_product, daemon=True).start()
         return
     if cmd in COMMANDS_EPIN:
         def work_epin():
@@ -944,7 +986,8 @@ def _poll_loop():
                 {"command": "order", "description": "Статус заказа по номеру"},
                 {"command": "fragment", "description": "Проверка Fragment (звёзды), без оплаты"},
                 {"command": "stars", "description": "Выдать звёзды по заказу через Fragment (с оплатой)"},
-                {"command": "epin", "description": "Поиск в каталоге EpinBy, без покупки"}]
+                {"command": "epin", "description": "Поиск в каталоге EpinBy, без покупки"},
+                {"command": "product", "description": "Карточка GGSel: опции и проверка автовыдачи"}]
         tg("setMyCommands", commands=cmds)
     except Exception as e:
         print("Команды:", _hide(e)[:200])

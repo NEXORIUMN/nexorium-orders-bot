@@ -19,9 +19,36 @@ from urllib.parse import urlencode
 import requests
 
 BASE = "https://packetuphub.com"
-KEY = os.getenv("PACKETUP_KEY", "").strip()
-SECRET = os.getenv("PACKETUP_SECRET", "").strip()
 CATALOG_TTL = 10 * 60
+
+
+def _env(*names):
+    for name in names:
+        value = os.getenv(name, "").strip().strip('"').strip("'").strip()
+        if value:
+            return value, name
+    return "", None
+
+
+KEY, KEY_VAR = _env("PACKETUP_KEY", "PACKETUP_KEY_ID", "PACKETUP_API_KEY", "PACKETUP_ID", "PACKETUPHUB_KEY")
+SECRET, SECRET_VAR = _env("PACKETUP_SECRET", "PACKETUP_API_SECRET", "PACKETUP_SECRET_KEY", "PACKETUPHUB_SECRET")
+# обе части в одной переменной («kh_… sk_…» или «kh_…:sk_…»)
+for _blob in (KEY, SECRET):
+    _kh = next((t for t in _blob.replace(":", " ").replace(",", " ").split() if t.startswith("kh_")), "")
+    _sk = next((t for t in _blob.replace(":", " ").replace(",", " ").split() if t.startswith("sk_")), "")
+    if _kh and _sk:
+        KEY, SECRET = _kh, _sk
+if KEY.startswith("sk_") and SECRET.startswith("kh_"):   # перепутаны местами
+    KEY, SECRET = SECRET, KEY
+
+
+def missing():
+    out = []
+    if not KEY:
+        out.append("PACKETUP_KEY (id ключа kh_…)")
+    if not SECRET:
+        out.append("PACKETUP_SECRET (секрет sk_…)")
+    return out
 
 
 class PacketUpError(Exception):
@@ -141,6 +168,8 @@ def search(query, limit=30):
 def status_line():
     """Строка для стартового сообщения бота."""
     if not configured():
+        if KEY or SECRET:
+            return "⚠️ PacketUP HUB: не хватает переменной " + ", ".join(missing())
         return None
     try:
         b = balance()

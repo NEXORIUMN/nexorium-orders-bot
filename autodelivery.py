@@ -2501,7 +2501,8 @@ def _pup_startup_report():
             continue
         mode = "🧪 тест" if _mix_dry(product) else "🟢 боевой"
         if not packetup.configured():
-            lines.append(f"📦 {product.get('title', key)} (карточка {key}): {mode}; PacketUP HUB не подключён")
+            lines.append(f"📦 {product.get('title', key)} (карточка {key}): {mode}; PacketUP HUB не подключён — "
+                         f"в Railway (сервис nexorium-orders-bot) нет {', '.join(packetup.missing())}")
             continue
         try:
             item, err = _pup_pick(product)

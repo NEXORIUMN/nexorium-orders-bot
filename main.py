@@ -69,7 +69,8 @@ def hide(text):
     """Убирает токен и ключ из текста ошибок."""
     text = str(text)
     for secret in (TG_TOKEN, API_KEY, autodelivery.EPINBY_KEY, autodelivery.g2bulk.KEY,
-                   *autodelivery.fragment_stars.secrets(), *ggsel_cabinet.secrets()):
+                   *autodelivery.fragment_stars.secrets(), *ggsel_cabinet.secrets(),
+                   *autodelivery.packetup.secrets()):
         if secret:
             text = text.replace(secret, "***")
     return text

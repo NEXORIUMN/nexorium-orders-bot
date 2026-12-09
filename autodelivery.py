@@ -62,6 +62,7 @@ import requests
 
 import fragment_stars
 import g2bulk
+import packetup
 
 print = functools.partial(print, flush=True)
 
@@ -217,6 +218,12 @@ def setup(notify, send_chat, hide, product_data=None, read_chat=None, read_chat_
     if report:
         text += "\n\n" + report
     try:
+        report = packetup.status_line()
+    except Exception as e:
+        report = f"⚠️ PacketUP HUB: проверка не удалась ({_hide(e)[:120]})"
+    if report:
+        text += "\n\n" + report
+    try:
         report = fragment_stars.startup_report(DRY_RUN)
     except Exception as e:
         report = f"⚠️ Fragment: проверка не удалась ({_hide(e)[:120]})"
@@ -234,7 +241,7 @@ def is_on():
 def _hide(text):
     fn = _hooks.get("hide")
     text = str(text)
-    for secret in (EPINBY_KEY, g2bulk.KEY, *fragment_stars.secrets()):
+    for secret in (EPINBY_KEY, g2bulk.KEY, *fragment_stars.secrets(), *packetup.secrets()):
         if secret:
             text = text.replace(secret, "***")
     return fn(text) if fn else text

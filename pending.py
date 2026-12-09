@@ -60,6 +60,7 @@ COMMANDS_EPIN = ("epin", "епин")
 COMMANDS_PRODUCT = ("product", "карточка")
 COMMANDS_CODE = ("code", "код")
 COMMANDS_CHAT = ("chat", "чат")
+COMMANDS_PUP = ("pup", "packetup")
 
 
 def _chat_text(inv):
@@ -810,7 +811,8 @@ HELP = (
     "/epin playstation turkey — поиск товаров в каталоге EpinBy (коды и пополнения), без покупки\n"
     "/product 105388305 — карточка GGSel: опции, варианты и проверка автовыдачи\n"
     "/code 12345678 — выдать код (PSN и т.п.), не дожидаясь ответа покупателя «Готов»\n"
-    "/chat 12345678 — что бот видит в чате заказа и статус автовыдачи"
+    "/chat 12345678 — что бот видит в чате заказа и статус автовыдачи\n"
+    "/pup fortnite crew — поиск в каталоге PacketUP HUB, без покупки"
 )
 
 
@@ -871,7 +873,8 @@ def _handle_message(msg):
     chat, user = msg.get("chat") or {}, msg.get("from")
     known = (cmd in COMMANDS_PENDING or cmd in COMMANDS_ORDER or cmd in COMMANDS_FRAGMENT
              or cmd in COMMANDS_STARS or cmd in COMMANDS_EPIN or cmd in COMMANDS_PRODUCT
-             or cmd in COMMANDS_CODE or cmd in COMMANDS_CHAT or cmd in ("start", "help"))
+             or cmd in COMMANDS_CODE or cmd in COMMANDS_CHAT or cmd in COMMANDS_PUP
+             or cmd in ("start", "help"))
     if not known:
         return
     if not _allowed(chat, user):
@@ -890,6 +893,16 @@ def _handle_message(msg):
         raw_mode = bool(re.search(r"\b(raw|все|full)\b", args.lower()))
         for inv in invs:
             _send(chat_id, _order_text(inv, raw_mode), reply_to=msg.get("message_id"))
+        return
+    if cmd in COMMANDS_PUP:
+        def work_pup():
+            import packetup
+            try:
+                text = packetup.search(args)
+            except Exception as e:
+                text = f"❌ /pup: ошибка {_hide(e)[:200]}"
+            _send(chat_id, html.escape(text)[:4000], reply_to=msg.get("message_id"))
+        threading.Thread(target=work_pup, daemon=True).start()
         return
     if cmd in COMMANDS_CHAT:
         inv = re.sub(r"\D", "", args)

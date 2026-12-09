@@ -2279,6 +2279,61 @@ def _ep_topups(fresh=False):
     return items
 
 
+_ep_voucher_cache = {"ts": 0, "items": []}
+
+
+def _ep_vouchers(fresh=False):
+    """Все ваучеры (товары-коды) EpinBy, с кэшем на 10 минут."""
+    if not fresh and _ep_voucher_cache["items"] and time.time() - _ep_voucher_cache["ts"] < EP_CATALOGUE_TTL:
+        return _ep_voucher_cache["items"]
+    items, page = [], 1
+    while page <= 50:
+        r = requests.get(EPINBY_API + "/products", params={"type": "voucher", "per_page": 100, "page": page},
+                         headers={"X-API-KEY": EPINBY_KEY, "Accept": "application/json"}, timeout=30)
+        data = r.json()
+        if not data.get("success"):
+            raise EpinbyError((data.get("error") or {}).get("code", "UNKNOWN"),
+                              (data.get("error") or {}).get("message", "каталог не получен"), r.status_code)
+        items += data.get("data") or []
+        if page >= int((data.get("meta") or {}).get("last_page") or 1):
+            break
+        page += 1
+    _ep_voucher_cache.update(ts=time.time(), items=items)
+    return items
+
+
+def epinby_search(query, limit=30):
+    """Поиск по каталогу EpinBy (ваучеры и пополнения) для команды /epin. -> текст."""
+    words = [w for w in re.split(r"\s+", str(query or "").lower().strip()) if w]
+    if not words:
+        return "Пример: /epin playstation turkey"
+    if not EPINBY_KEY:
+        return "Не задан EPINBY_API_KEY."
+    found, errors = [], []
+    for kind, loader in (("код", _ep_vouchers), ("пополнение", _ep_topups)):
+        try:
+            items = loader()
+        except Exception as e:
+            errors.append(f"{kind}: {_hide(e)[:100]}")
+            continue
+        for it in items:
+            text = f"{it.get('category') or ''} {it.get('game') or ''} {it.get('name') or ''}".lower()
+            if all(w in text for w in words):
+                found.append((kind, it))
+    lines = [f"🔎 EpinBy: «{query}» — найдено {len(found)}"]
+    for kind, it in found[:limit]:
+        stock = it.get("stock_count")
+        stock = f", в наличии {stock}" if stock not in (None, "") else (
+            f", {it.get('stock_status')}" if it.get("stock_status") else "")
+        lines.append(f"• id {it.get('id')} · {kind} · {it.get('category') or it.get('game') or ''} — "
+                     f"{it.get('name')} · ${it.get('price')}{stock}")
+    if len(found) > limit:
+        lines.append(f"…и ещё {len(found) - limit}, уточните запрос")
+    if errors:
+        lines.append("⚠️ Не загрузилось: " + "; ".join(errors))
+    return "\n".join(lines)
+
+
 def _ep_category_candidates(product):
     """Категории EpinBy, в названии которых есть category_match. -> {id: название}"""
     want = str(product.get("category_match") or "").strip().lower()

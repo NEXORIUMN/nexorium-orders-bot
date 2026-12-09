@@ -56,6 +56,7 @@ COMMANDS_PENDING = ("pending", "ozhidaet", "ожидает", "ожидают", "
 COMMANDS_ORDER = ("order", "заказ")
 COMMANDS_FRAGMENT = ("fragment", "фрагмент")
 COMMANDS_STARS = ("stars", "звезды", "звёзды")
+COMMANDS_EPIN = ("epin", "епин")
 
 _h = {}                    # функции из main.py
 _file_lock = threading.Lock()
@@ -680,7 +681,7 @@ def _run_count(chat_id, message_id, start, end, preset=None):
 
 def _order_raw_text(inv, info):
     """Все поля ответа GGSel по заказу, кроме данных покупателя и опций (для сверки статусов)."""
-    hidden = {"buyer_info", "options", "query_string"}
+    hidden = {"buyer_info", "query_string"}
     lines = [f"🔎 <b>Заказ {html.escape(inv)} — все поля GGSel</b>"]
     for key in sorted(info):
         if key in hidden:
@@ -751,7 +752,8 @@ HELP = (
     "/order 12345678 — статус одного заказа\n"
     "/fragment — проверить Fragment: кошелёк, баланс, вход\n"
     "/fragment @username 50 — тест покупки звёзд без оплаты (счёт создаётся, но не оплачивается)\n"
-    "/stars 12345678 — выдать звёзды по заказу через Fragment, если автовыдача не прошла (с оплатой!)"
+    "/stars 12345678 — выдать звёзды по заказу через Fragment, если автовыдача не прошла (с оплатой!)\n"
+    "/epin playstation turkey — поиск товаров в каталоге EpinBy (коды и пополнения), без покупки"
 )
 
 
@@ -811,7 +813,7 @@ def _handle_message(msg):
     cmd = cmd.lower()
     chat, user = msg.get("chat") or {}, msg.get("from")
     known = (cmd in COMMANDS_PENDING or cmd in COMMANDS_ORDER or cmd in COMMANDS_FRAGMENT
-             or cmd in COMMANDS_STARS or cmd in ("start", "help"))
+             or cmd in COMMANDS_STARS or cmd in COMMANDS_EPIN or cmd in ("start", "help"))
     if not known:
         return
     if not _allowed(chat, user):
@@ -830,6 +832,16 @@ def _handle_message(msg):
         raw_mode = bool(re.search(r"\b(raw|все|full)\b", args.lower()))
         for inv in invs:
             _send(chat_id, _order_text(inv, raw_mode), reply_to=msg.get("message_id"))
+        return
+    if cmd in COMMANDS_EPIN:
+        def work_epin():
+            import autodelivery
+            try:
+                text = autodelivery.epinby_search(args)
+            except Exception as e:
+                text = f"❌ /epin: ошибка {_hide(e)[:200]}"
+            _send(chat_id, html.escape(text)[:4000], reply_to=msg.get("message_id"))
+        threading.Thread(target=work_epin, daemon=True).start()
         return
     if cmd in COMMANDS_STARS:
         inv = re.sub(r"\D", "", args)
@@ -931,7 +943,8 @@ def _poll_loop():
         cmds = [{"command": "pending", "description": "Заказы в статусе «ожидает» за период"},
                 {"command": "order", "description": "Статус заказа по номеру"},
                 {"command": "fragment", "description": "Проверка Fragment (звёзды), без оплаты"},
-                {"command": "stars", "description": "Выдать звёзды по заказу через Fragment (с оплатой)"}]
+                {"command": "stars", "description": "Выдать звёзды по заказу через Fragment (с оплатой)"},
+                {"command": "epin", "description": "Поиск в каталоге EpinBy, без покупки"}]
         tg("setMyCommands", commands=cmds)
     except Exception as e:
         print("Команды:", _hide(e)[:200])

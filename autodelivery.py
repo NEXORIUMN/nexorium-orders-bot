@@ -47,6 +47,7 @@ FRAGMENT_COOKIES, TONCENTER_API_KEY. Пока они не заданы, звёз
 Коды EpinBy (kind "epinby_voucher", например PSN Турция): бот берёт номинал из опций заказа
 («500 TL»), покупает код (или несколько, если сумму нужно сложить из номиналов) и отправляет
 его покупателю в чат GGSel с инструкцией. Если код не пришёл через API — в группу, выдать вручную.
+    PUP_DRY_RUN     - ключи PacketUP HUB (kind "packetup_code", Fortnite Crew): "1" (по умолчанию) — тест, "0" — боевой.
     VOUCHER_DRY_RUN - по умолчанию как dry_run_default в products.json (сейчас "0", боевой); "1": тест — в группу
                       пишется, что было бы куплено, ничего не покупается.
 """
@@ -224,6 +225,12 @@ def setup(notify, send_chat, hide, product_data=None, read_chat=None, read_chat_
     if report:
         text += "\n\n" + report
     try:
+        report = _pup_startup_report()
+    except Exception as e:
+        report = f"⚠️ Товары PacketUP: проверка не удалась ({_hide(e)[:120]})"
+    if report:
+        text += "\n" + report
+    try:
         report = fragment_stars.startup_report(DRY_RUN)
     except Exception as e:
         report = f"⚠️ Fragment: проверка не удалась ({_hide(e)[:120]})"
@@ -400,7 +407,9 @@ def start(sale, info, invoice_id, product_id):
             _notify(f"ℹ️ Карточка {product_id} («{sale_name[:80]}») нет в настройках — "
                     f"выдаю как «{product.get('title', key)}» (по названию).")
     needs_g2 = product.get("kind") == "g2bulk"
-    if (needs_g2 and not g2bulk.KEY) or (not needs_g2 and not EPINBY_KEY):
+    needs_pup = product.get("kind") == "packetup_code"
+    if (needs_g2 and not g2bulk.KEY) or (needs_pup and not packetup.configured()) or \
+            (not needs_g2 and not needs_pup and not EPINBY_KEY):
         _notify(f"⚠️ Заказ {invoice_id}: нет ключа поставщика для «{product.get('title', '')}», "
                 f"выдайте вручную.")
         return False
@@ -457,6 +466,8 @@ def _deliver_safe(invoice_id, product, info, resume=None):
             _deliver_g2bulk(invoice_id, product, info, resume)
         elif product.get("kind") == "epinby_mix":
             _deliver_mix(invoice_id, product, info, resume)
+        elif product.get("kind") == "packetup_code":
+            _deliver_packetup(invoice_id, product, info, resume)
         elif product.get("kind") == "epinby_voucher":
             _deliver_voucher(invoice_id, product, info, resume)
         else:
@@ -2312,6 +2323,193 @@ def _deliver_voucher(invoice_id, product, info, resume=None):
     _notify(f"✅ Заказ {invoice_id} выдан автоматически: {title} {total} — код отправлен покупателю в чат "
             f"({', '.join(_mask(c) for c in codes)}).\nEpinBy: {listing}, заказ #{', #'.join(done_orders)}"
             f"{margin}" + _balance_line())
+
+
+# ---------------------------------------------------------------- ключи PacketUP HUB: Fortnite Crew и т.п.
+
+MSG_PUP_TEMPLATES = {
+    "fortnite": (
+        "✅ Спасибо за покупку!\n\n"
+        "🎥 Важно: включите запись экрана ДО того, как откроете ключ (он в самом конце сообщения), "
+        "и не выключайте до конца активации. Без видео претензии не принимаются.\n\n"
+        "Как активировать (всё в одном браузере):\n"
+        "1. Войдите в свой аккаунт на epicgames.com\n"
+        "2. Откройте bypriceactivate.pro/fortnite\n"
+        "3. В поле «Список кодов» вставьте ваш ключ (он в конце сообщения)\n"
+        "4. Нажмите «Получить код Epic» и скопируйте весь текст на открывшейся странице\n"
+        "5. Вставьте его в поле «Код Epic или полный ответ страницы»\n"
+        "6. Нажмите «Проверить Epic-аккаунт и коды», подтвердите аккаунт и дождитесь начисления\n\n"
+        "⚠️ Ошибка? Обновите страницу из п. 4 и скопируйте текст заново. Не помогло — напишите нам в этот чат "
+        "и приложите видео; спор сразу не открывайте, мы поможем.\n\n"
+        "🔐 Код Epic даёт партнёру временный доступ к аккаунту только для активации — никому, кроме сайта из п. 2, "
+        "его не передавайте. После активации можно выйти из всех сессий в настройках аккаунта Epic.\n\n"
+        "После активации подтвердите заказ и оставьте отзыв 🙏\n"
+        "Приятной игры! 💙\n\n"
+        "{codes}"
+    ),
+}
+PUP_FINAL = {"COMPLETED", "PARTIAL", "FAILED"}
+
+
+def _pup_codes_line(codes):
+    if len(codes) == 1:
+        return f"🔑 Ваш ключ: {codes[0]}"
+    return "🔑 Ваши ключи (активируйте все):\n" + "\n".join(f"{i}) {c}" for i, c in enumerate(codes, 1))
+
+
+def _pup_pick(product):
+    """Товар PacketUP для карточки: по pup_sku или по словам pup_match (один вид товара). -> (товар, ошибка)."""
+    items = packetup.products()
+    if product.get("pup_sku"):
+        found = [it for it in items if str(it.get("sku")) == str(product["pup_sku"])]
+    else:
+        words = [w.lower() for w in product.get("pup_match", [])]
+        ex = re.compile(product["pup_exclude"], re.I) if product.get("pup_exclude") else None
+        found = []
+        for it in items:
+            text = " ".join(str(it.get(k) or "") for k in ("name", "product", "denomination", "category"))
+            if all(any(v in text.lower() for v in w.split("|")) for w in words) and not (ex and ex.search(text)):
+                found.append(it)
+    if product.get("pup_kind"):
+        found = [it for it in found if str(it.get("kind")) == product["pup_kind"]]
+    avail = [it for it in found if it.get("available", True) is not False]
+    if not found:
+        return None, "подходящего товара нет в каталоге PacketUP HUB"
+    if not avail:
+        return None, f"«{found[0].get('name')}» сейчас нет в наличии в PacketUP HUB"
+    names = {str(it.get("name")) for it in avail}
+    if len(names) > 1:
+        return None, "подходит несколько разных товаров PacketUP, не угадываю: " + "; ".join(sorted(names))[:400]
+    return sorted(avail, key=lambda it: float(it.get("price") or 1e9))[0], None
+
+
+def _deliver_packetup(invoice_id, product, info, resume=None):
+    title = product.get("title", "Товар")
+    dry = _mix_dry(product)
+    if resume:
+        qty = int(resume.get("qty") or 1)
+        paid_usd, paid_kind = resume.get("paid_usd"), resume.get("paid_kind")
+    else:
+        try:
+            qty = int(float((info or {}).get("cnt_goods") or 1))
+        except (TypeError, ValueError):
+            qty = 1
+        if not 1 <= qty <= int(product.get("max_qty", 5)):
+            _set_status(invoice_id, status="manual", error=f"количество {qty}")
+            _notify(f"❗ Автовыдача, заказ {invoice_id} ({title}): необычное количество ({qty}), выдайте вручную.")
+            return
+        paid_usd, paid_kind = _steam_paid_usd(info)
+    try:
+        item, err = _pup_pick(product)
+    except packetup.PacketUpError as e:
+        item, err = None, f"каталог PacketUP HUB не получен ({e.code} {e.message})"
+    if not item:
+        _set_status(invoice_id, status="manual", error=err[:300])
+        _notify(f"❗ Заказ {invoice_id}: {title} — {err}. Выдайте вручную.")
+        return
+    sku = str(item.get("sku"))
+    cost = float(item.get("price") or 0) * qty
+    label = f"«{item.get('name')}» ×{qty}" if qty > 1 else f"«{item.get('name')}»"
+    if not resume:
+        _set_status(invoice_id, status="new", plan=[sku], sku=sku, qty=qty, paid_usd=paid_usd, paid_kind=paid_kind)
+    share = float(product.get("max_cost_share", 1.0))
+    if paid_usd and cost > paid_usd * share:
+        _set_status(invoice_id, status="manual", error="себестоимость выше оплаты")
+        _notify(f"❗ Заказ {invoice_id}: {title} — {label} стоит ${cost:.2f} в PacketUP, а наша {paid_kind} "
+                f"≈ ${paid_usd:.2f}. Не покупаю (был бы минус), выдайте вручную.")
+        return
+    margin = f"\nНаша {paid_kind} ≈ ${paid_usd:.2f}, прибыль ≈ ${paid_usd - cost:.2f}" if paid_usd else ""
+    if dry:
+        _set_status(invoice_id, status="dry_run")
+        _notify(f"🧪 Тест. Заказ {invoice_id}: {title}.\nКупил бы в PacketUP HUB: {label} (sku {sku}) = ${cost:.2f}"
+                f"{margin}\nКлюч с инструкцией отправил бы покупателю в чат. Ничего не куплено (тестовый режим).")
+        return
+
+    _set_status(invoice_id, status="in_progress", buy_started=True)
+    idem = f"ggsel-{invoice_id}-pup"   # тот же ключ после перезапуска — тот же заказ, без дубля
+    order, err = None, "нет ответа"
+    for attempt in range(NET_RETRIES):
+        try:
+            order = packetup.create_order(sku, idem, quantity=qty)
+            break
+        except packetup.PacketUpError as e:
+            err = f"{e.code} {e.message}"
+            if e.code != "NETWORK" and (e.status or 0) < 500:
+                if "balance" in str(e.code).lower() or "fund" in str(e.code).lower():
+                    _notify("💸 На балансе PacketUP HUB не хватает денег! Пополните баланс.")
+                break
+            time.sleep(min(5 * 2 ** attempt, 120))
+    if order is None:
+        _set_status(invoice_id, status="manual", error=err[:300])
+        _notify(f"❗ Заказ {invoice_id}: {title} — PacketUP HUB не принял заказ: {err}. Выдайте вручную.")
+        return
+    order_id = order.get("id") or order.get("order_id")
+    last = {"data": order}
+
+    def status_now():
+        data = packetup.get_order(order_id) or {}
+        last["data"] = data
+        return data.get("status")
+
+    status = str(order.get("status") or "").upper()
+    if status not in PUP_FINAL:
+        status = _poll(status_now, PUP_FINAL, label=f"Заказ {invoice_id}")
+    else:
+        try:
+            status_now()
+        except Exception:
+            pass
+    data = last["data"] or {}
+    codes = [str(it.get("code") or it.get("pin") or it.get("claim_url"))
+             for it in data.get("items") or []
+             if str(it.get("status") or "").lower() == "delivered" and (it.get("code") or it.get("pin") or it.get("claim_url"))]
+    if not codes:
+        reasons = ", ".join(str(it.get("failure_reason")) for it in data.get("items") or [] if it.get("failure_reason"))
+        _set_status(invoice_id, status="manual", error=f"PacketUP {order_id}: {status}")
+        _notify(f"❗ Заказ {invoice_id}: {title} — PacketUP HUB, заказ {data.get('number') or order_id}: статус {status}"
+                + (f" ({reasons})" if reasons else "") + ", ключ не получен. Деньги за невыданное PacketUP возвращает. "
+                f"Выдайте вручную.")
+        return
+    template = MSG_PUP_TEMPLATES.get(product.get("message", ""), "✅ Спасибо за покупку!\n\n{codes}")
+    text = template.format(codes=_pup_codes_line(codes))
+    fn = _hooks.get("send_chat")
+    try:
+        if not fn:
+            raise RuntimeError("отправка в чат не настроена")
+        fn(invoice_id, text)
+    except Exception as e:
+        _set_status(invoice_id, status="manual", error="ключ куплен, но не отправлен в чат")
+        _notify(f"❗ Заказ {invoice_id}: {title} — ключ куплен, но в чат GGSel не отправился ({_hide(e)[:150]}). "
+                f"Отправьте покупателю вручную:\n" + "\n".join(codes))
+        return
+    _set_status(invoice_id, status="done")
+    partial = f"\n⚠️ Выдано {len(codes)} из {qty} — остальное PacketUP вернул на баланс." if len(codes) < qty else ""
+    try:
+        bal = packetup.balance().get("available")
+        bal_line = f"\n📦 Баланс PacketUP HUB: ${bal}"
+    except Exception:
+        bal_line = ""
+    _notify(f"✅ Заказ {invoice_id} выдан автоматически: {title} — ключ с инструкцией отправлен покупателю "
+            f"({', '.join(_mask(c) for c in codes)}).\nPacketUP HUB: {label}, заказ {data.get('number') or order_id}"
+            f"{margin}{partial}{bal_line}")
+
+
+def _pup_startup_report():
+    lines = []
+    for key, product in _config.get("ggsel_products", {}).items():
+        if key.startswith("_") or product.get("kind") != "packetup_code":
+            continue
+        mode = "🧪 тест" if _mix_dry(product) else "🟢 боевой"
+        if not packetup.configured():
+            lines.append(f"📦 {product.get('title', key)} (карточка {key}): {mode}; PacketUP HUB не подключён")
+            continue
+        try:
+            item, err = _pup_pick(product)
+            what = f"«{item.get('name')}» ${item.get('price')} (sku {item.get('sku')})" if item else err
+        except Exception as e:
+            what = f"каталог не получен ({_hide(e)[:100]})"
+        lines.append(f"📦 {product.get('title', key)} (карточка {key}): {mode}; PacketUP: {what}")
+    return "\n".join(lines) or None
 
 
 def _voucher_startup_report():

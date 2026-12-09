@@ -263,14 +263,38 @@ def format_sale(sale, info):
     return "\n".join(lines)
 
 
+TG_LIMIT = 4000   # Telegram принимает до 4096 символов в сообщении
+
+
+def _tg_chunks(text, limit=TG_LIMIT):
+    """Длинное сообщение -> части не длиннее limit, по границам строк."""
+    parts, cur = [], ""
+    for line in str(text).split("\n"):
+        while len(line) > limit:
+            if cur:
+                parts.append(cur)
+                cur = ""
+            parts.append(line[:limit])
+            line = line[limit:]
+        if cur and len(cur) + 1 + len(line) > limit:
+            parts.append(cur)
+            cur = line
+        else:
+            cur = f"{cur}\n{line}" if cur else line
+    if cur:
+        parts.append(cur)
+    return parts or [str(text)]
+
+
 def send_telegram(text):
-    r = requests.post(
-        f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
-        json={"chat_id": TG_CHAT_ID, "text": text, "parse_mode": "HTML"},
-        timeout=20,
-    )
-    if not r.ok:
-        raise RuntimeError(f"Telegram не принял сообщение: {r.text[:300]}")
+    for chunk in _tg_chunks(text):
+        url = f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage"
+        r = requests.post(url, json={"chat_id": TG_CHAT_ID, "text": chunk, "parse_mode": "HTML"}, timeout=20)
+        if r.status_code == 400 and "parse" in r.text.lower():
+            # в тексте «&» или «<» (например, «App Store & iTunes») — отправляем без разметки
+            r = requests.post(url, json={"chat_id": TG_CHAT_ID, "text": chunk}, timeout=20)
+        if not r.ok:
+            raise RuntimeError(f"Telegram не принял сообщение: {r.text[:300]}")
 
 
 def notify(text):

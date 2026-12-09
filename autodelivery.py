@@ -184,6 +184,23 @@ def setup(notify, send_chat, hide, product_data=None, read_chat=None, read_chat_
         notify("⚠️ Автовыдача не запущена: не задан ключ ни EpinBy, ни G2Bulk.")
         return
     load_config()
+    # отчёт о запуске собирается в фоне: проверки поставщиков могут идти минутами (EpinBy ограничивает
+    # частоту запросов), а заказы ждать не должны
+    threading.Thread(target=_startup_announce_safe, args=(notify,), name="startup-report", daemon=True).start()
+    _resume_unfinished()
+    threading.Thread(target=_stock_import_safe, name="stock-import", daemon=True).start()
+    threading.Thread(target=_buyer_watch_loop, name="buyer-watch", daemon=True).start()
+
+
+def _startup_announce_safe(notify):
+    try:
+        _startup_announce(notify)
+    except Exception as e:
+        print("Автовыдача: отчёт о запуске не собран", _hide(e)[:200])
+        notify(f"🤖 Автовыдача включена, но отчёт о запуске не собран: {_hide(e)[:200]}")
+
+
+def _startup_announce(notify):
     mode = "🧪 ТЕСТОВЫЙ режим (ничего не покупаю)" if DRY_RUN else "🟢 БОЕВОЙ режим"
     products = len([k for k in _config.get("ggsel_products", {}) if not k.startswith("_")])
     text = f"🤖 Автовыдача включена. {mode}.\nТоваров на автомате: {products}."
@@ -237,10 +254,8 @@ def setup(notify, send_chat, hide, product_data=None, read_chat=None, read_chat_
         report = f"⚠️ Fragment: проверка не удалась ({_hide(e)[:120]})"
     if report:
         text += "\n\n" + report
-    notify(text)
-    _resume_unfinished()
-    threading.Thread(target=_stock_import_safe, name="stock-import", daemon=True).start()
-    threading.Thread(target=_buyer_watch_loop, name="buyer-watch", daemon=True).start()
+    if not notify(text):
+        print("Автовыдача: отчёт о запуске не отправился в Telegram, длина", len(text))
 
 
 def _stock_import_safe():

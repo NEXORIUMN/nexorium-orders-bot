@@ -47,7 +47,7 @@ FRAGMENT_COOKIES, TONCENTER_API_KEY. Пока они не заданы, звёз
 Коды EpinBy (kind "epinby_voucher", например PSN Турция): бот берёт номинал из опций заказа
 («500 TL»), покупает код (или несколько, если сумму нужно сложить из номиналов) и отправляет
 его покупателю в чат GGSel с инструкцией. Если код не пришёл через API — в группу, выдать вручную.
-    VOUCHER_DRY_RUN - по умолчанию как dry_run_default в products.json (сейчас "1", тест); "1": тест — в группу
+    VOUCHER_DRY_RUN - по умолчанию как dry_run_default в products.json (сейчас "0", боевой); "1": тест — в группу
                       пишется, что было бы куплено, ничего не покупается.
 """
 
@@ -2095,12 +2095,21 @@ def _voucher_codes(data):
     """Коды из ответа EpinBy по заказу (поля delivery / codes / vouchers / pins …)."""
     keys = {"delivery", "codes", "code", "vouchers", "voucher", "voucher_codes", "pins", "pin",
             "serials", "serial", "keys", "key", "items", "cards", "card", "value", "secret"}
+    skip = {"status", "order_id", "id", "product", "product_id", "name", "title", "player", "price", "amount",
+            "currency", "callback_url", "callback_mode", "message", "type", "kind", "format", "note", "notes",
+            "description", "instruction", "instructions", "game", "category", "region", "error", "qty", "quantity"}
     found = []
+
+    def looks_like_code(v):
+        # PSN и подобные: буквы/цифры с дефисами, без пробелов-фраз, дат, ссылок и почты
+        return (6 <= len(v) <= 120 and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9\-_ ]*[A-Za-z0-9]", v)
+                and (re.search(r"\d", v) or "-" in v) and v.count(" ") <= 3
+                and v.upper() not in EP_DONE | EP_FAILED)
 
     def take(value, inside):
         if isinstance(value, str):
             v = value.strip()
-            if inside and 6 <= len(v) <= 120 and re.search(r"[A-Za-z0-9]", v) and v.upper() not in EP_DONE | EP_FAILED:
+            if inside and looks_like_code(v):
                 found.append(v)
         elif isinstance(value, list):
             for x in value:
@@ -2108,8 +2117,7 @@ def _voucher_codes(data):
         elif isinstance(value, dict):
             for k, x in value.items():
                 kl = str(k).lower()
-                if kl in ("status", "order_id", "id", "product", "product_id", "name", "player", "created_at",
-                          "updated_at", "price", "currency", "callback_url", "message"):
+                if kl in skip or kl.endswith("_at") or kl.endswith("_url") or kl.startswith("date"):
                     continue
                 take(x, inside or kl in keys)
 
@@ -2195,6 +2203,10 @@ def _deliver_voucher(invoice_id, product, info, resume=None):
             _notify(f"❗ Заказ {invoice_id}: {title} {total} — не смог отправить покупателю предупреждение о "
                     f"видеозаписи ({_hide(e)[:150]}). Код не покупал, выдайте вручную.")
             return
+        # точка отсчёта — само предупреждение: всё, что покупатель напишет позже, имеет больший id
+        own = [int(m.get("id")) for m in (_hooks.get("read_chat") or (lambda _i: []))(invoice_id) or []
+               if str(m.get("id") or "").isdigit() and not _is_buyer(m)]
+        baseline = max(own) if own and max(own) > baseline else baseline
         _set_status(invoice_id, status="await_buyer", baseline_id=baseline, seen_id=baseline,
                     warned_at=time.time(), reminders=0)
         _notify(f"⏳ Заказ {invoice_id}: {title} {total} — покупателю отправлено предупреждение о видеозаписи, "

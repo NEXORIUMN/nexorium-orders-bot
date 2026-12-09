@@ -657,7 +657,7 @@
       "voucher_regex": "(\\d[\\d\\s]*)\\s*(?:tl|try|₺)",
       "amount_option": "номинал|сумма|лир|tl|try|пополн",
       "dry_run_env": "VOUCHER_DRY_RUN",
-      "dry_run_default": "1",
+      "dry_run_default": "0",
       "max_cost_share": 1.0,
       "max_codes": 5,
       "confirm_before_code": true
@@ -674,7 +674,7 @@
       "voucher_regex": "(\\d[\\d\\s]*)\\s*(?:tl|try|₺)",
       "amount_option": "номинал|сумма|лир|tl|try|пополн",
       "dry_run_env": "VOUCHER_DRY_RUN",
-      "dry_run_default": "1",
+      "dry_run_default": "0",
       "max_cost_share": 1.0,
       "max_codes": 5,
       "confirm_before_code": true

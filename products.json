@@ -669,7 +669,7 @@
       "_comment": "Набор Fortnite Crew — ключ из PacketUP HUB, покупателю сообщение с инструкцией (bypriceactivate.pro) и ключом в конце. pup_sku — точный товар (пусто: ищем по pup_match, нужен ровно один вид товара).",
       "title": "Fortnite Crew (набор)",
       "kind": "packetup_code",
-      "pup_sku": "",
+      "pup_sku": "fortnite-digital-activation-fortnite-crew-1-month",
       "pup_match": [
         "fortnite",
         "crew"

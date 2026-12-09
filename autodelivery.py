@@ -2767,26 +2767,72 @@ def _ep_clean(text):
     return re.sub(r"\s+", " ", t).strip().lower()
 
 
-def _ep_topups(fresh=False):
-    """Все товары-пополнения EpinBy (с кэшем на 10 минут)."""
-    if not fresh and _ep_catalogue["items"] and time.time() - _ep_catalogue["ts"] < EP_CATALOGUE_TTL:
-        return _ep_catalogue["items"]
+EP_STALE_OK = 6 * 3600      # если EpinBy не отдаёт каталог — можно пользоваться прошлым, не старше 6 ч
+_ep_fetch_lock = threading.Lock()
+
+
+def _ep_fetch_products(kind):
+    """Все товары EpinBy типа kind (topup / voucher) постранично, с повторами при 429/5xx и паузами."""
     items, page = [], 1
     while page <= 50:
-        headers = {"X-API-KEY": EPINBY_KEY, "Accept": "application/json"}
-        r = requests.get(EPINBY_API + "/products", params={"type": "topup", "per_page": 100, "page": page},
-                         headers=headers, timeout=30)
-        data = r.json()
-        if not data.get("success"):
-            raise EpinbyError((data.get("error") or {}).get("code", "UNKNOWN"),
-                              (data.get("error") or {}).get("message", "каталог не получен"), r.status_code)
+        data, last_err = None, None
+        for attempt in range(5):
+            try:
+                r = requests.get(EPINBY_API + "/products", params={"type": kind, "per_page": 100, "page": page},
+                                 headers={"X-API-KEY": EPINBY_KEY, "Accept": "application/json"}, timeout=30)
+            except Exception as e:
+                last_err = EpinbyError("NETWORK", _hide(e)[:150], 0)
+                time.sleep(2 * 2 ** attempt)
+                continue
+            try:
+                body = r.json()
+            except Exception:
+                body = {}
+            if isinstance(body, dict) and body.get("success"):
+                data = body
+                break
+            err = (body.get("error") if isinstance(body, dict) else None) or {}
+            msg = err.get("message") or (body.get("message") if isinstance(body, dict) else None) or r.text[:150]
+            last_err = EpinbyError(err.get("code") or f"HTTP {r.status_code}", f"каталог не получен: {msg}",
+                                   r.status_code)
+            if r.status_code == 429 or r.status_code >= 500:
+                try:
+                    wait = float(r.headers.get("Retry-After") or 0)
+                except ValueError:
+                    wait = 0
+                time.sleep(min(max(wait, 2 * 2 ** attempt), 60))
+                continue
+            break
+        if data is None:
+            raise last_err or EpinbyError("UNKNOWN", "каталог не получен", 0)
         items += data.get("data") or []
-        meta = data.get("meta") or {}
-        if page >= int(meta.get("last_page") or 1):
+        if page >= int((data.get("meta") or {}).get("last_page") or 1):
             break
         page += 1
-    _ep_catalogue.update(ts=time.time(), items=items)
+        time.sleep(0.3)
     return items
+
+
+def _ep_cached(cache, kind, fresh):
+    if not fresh and cache["items"] and time.time() - cache["ts"] < EP_CATALOGUE_TTL:
+        return cache["items"]
+    with _ep_fetch_lock:   # один запрос каталога за раз — EpinBy не любит пачки запросов
+        if not fresh and cache["items"] and time.time() - cache["ts"] < EP_CATALOGUE_TTL:
+            return cache["items"]
+        try:
+            items = _ep_fetch_products(kind)
+        except Exception as e:
+            if cache["items"] and time.time() - cache["ts"] < EP_STALE_OK:
+                print(f"EpinBy: каталог {kind} не обновился ({_hide(e)[:120]}), беру прошлый")
+                return cache["items"]
+            raise
+        cache.update(ts=time.time(), items=items)
+        return items
+
+
+def _ep_topups(fresh=False):
+    """Все товары-пополнения EpinBy (с кэшем на 10 минут)."""
+    return _ep_cached(_ep_catalogue, "topup", fresh)
 
 
 _ep_voucher_cache = {"ts": 0, "items": []}
@@ -2794,22 +2840,7 @@ _ep_voucher_cache = {"ts": 0, "items": []}
 
 def _ep_vouchers(fresh=False):
     """Все ваучеры (товары-коды) EpinBy, с кэшем на 10 минут."""
-    if not fresh and _ep_voucher_cache["items"] and time.time() - _ep_voucher_cache["ts"] < EP_CATALOGUE_TTL:
-        return _ep_voucher_cache["items"]
-    items, page = [], 1
-    while page <= 50:
-        r = requests.get(EPINBY_API + "/products", params={"type": "voucher", "per_page": 100, "page": page},
-                         headers={"X-API-KEY": EPINBY_KEY, "Accept": "application/json"}, timeout=30)
-        data = r.json()
-        if not data.get("success"):
-            raise EpinbyError((data.get("error") or {}).get("code", "UNKNOWN"),
-                              (data.get("error") or {}).get("message", "каталог не получен"), r.status_code)
-        items += data.get("data") or []
-        if page >= int((data.get("meta") or {}).get("last_page") or 1):
-            break
-        page += 1
-    _ep_voucher_cache.update(ts=time.time(), items=items)
-    return items
+    return _ep_cached(_ep_voucher_cache, "voucher", fresh)
 
 
 def epinby_search(query, limit=30):

@@ -823,7 +823,7 @@ HELP = (
     "/epinorder 145018 — заказ EpinBy: статус и что бот видит в поле с кодом\n"
     "/stock — запас кодов: купленные, но не отправленные (новые заказы берут код отсюда)\n"
     "/tostock 12345678 — переложить в запас коды заказа, которые покупателю не ушли\n"
-    "/stockadd 2000 XXXX-XXXX-XXXX — добавить код в запас вручную (номинал и код)\n"
+    "/stockadd psn 2000 XXXX-XXXX-XXXX — добавить код в запас вручную (группа psn или appstore, номинал, код)\n"
     "/stockdel ABCD — убрать код из запаса (код или последние 4 символа)"
 )
 
@@ -846,10 +846,16 @@ def _stock_command(cmd, args):
                    if not k.startswith("_") and p.get("kind") == "epinby_voucher"})
     skey = keys[0] if len(keys) == 1 else None
     if parts and not parts[0].isdigit():
-        skey = parts.pop(0)
+        word = parts.pop(0).lower()
+        found = [k for k in keys if k.lower() == word] or [k for k in keys if k.lower().startswith(word)]
+        skey = found[0] if len(found) == 1 else None
+        if not skey:
+            return f"Не знаю группу «{word}». Группы кодов: {', '.join(keys)}"
     if not skey or len(parts) < 2 or not parts[0].isdigit():
-        return ("Пример: /stockadd 2000 XXXX-XXXX-XXXX — номинал и код (можно несколько кодов одного номинала)"
-                + (f"\nГруппы кодов: {', '.join(keys)} — укажите первой: /stockadd {keys[0]} 2000 КОД" if len(keys) > 1 else ""))
+        if len(keys) > 1:
+            return ("Укажите группу, номинал и код: " + ", ".join(f"/stockadd {k.split('_')[0]} 500 КОД" for k in keys)
+                    + f"\nГруппы кодов: {', '.join(keys)}")
+        return "Пример: /stockadd 2000 XXXX-XXXX-XXXX — номинал и код (можно несколько кодов одного номинала)"
     value, out = int(parts[0]), []
     for code in parts[1:]:
         ok, text = autodelivery.stock_add(skey, value, code, src="вручную")

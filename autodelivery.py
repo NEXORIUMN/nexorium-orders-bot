@@ -1916,7 +1916,7 @@ MSG_VOUCHER_WARN = (
     "📹 Перед получением кода обязательно включите запись экрана:\n"
     "• запись должна начаться ДО получения кода и идти без остановки до успешной активации;\n"
     "• без склеек, обрезки, пауз и монтажа;\n"
-    "• в кадре должны быть этот чат с кодом, ввод кода в PlayStation Store и результат активации.\n\n"
+    "• в кадре должны быть этот чат с кодом, ввод кода в {store} и результат активации.\n\n"
     "❗ Видео, начатое после получения кода, не принимается — без такой записи претензии "
     "по коду не рассматриваются.\n\n"
     "Когда включите запись — напишите в этот чат «Готов», и код придёт автоматически."
@@ -2671,7 +2671,8 @@ def _deliver_voucher(invoice_id, product, info, resume=None):
         try:
             if not fn:
                 raise RuntimeError("отправка в чат не настроена")
-            fn(invoice_id, product.get("warn_text") or MSG_VOUCHER_WARN.format(title=_voucher_title(product, total)))
+            fn(invoice_id, product.get("warn_text") or MSG_VOUCHER_WARN.format(
+                title=_voucher_title(product, total), store=product.get("store_name") or "PlayStation Store"))
         except Exception as e:
             _set_status(invoice_id, status="manual", error="предупреждение не отправилось")
             _notify(f"❗ Заказ {invoice_id}: {title} {total} — не смог отправить покупателю предупреждение о "

@@ -708,6 +708,27 @@
       "max_codes": 5,
       "confirm_before_code": true,
       "stock_key": "psn_tr"
+    },
+    "105393158": {
+      "_comment": "Карточка «App Store Турция» на GGSel — коды EpinBy (лиры), как PSN Турция: предупреждение о видеозаписи, код после ответа «Готов». Регион — по валюте TL/TRY в названии кода EpinBy.",
+      "title": "App Store Турция",
+      "card_name": "Подарочная карта App Store (Турция)",
+      "store_name": "App Store",
+      "kind": "epinby_voucher",
+      "voucher_match": [
+        "app store|appstore|apple|itunes"
+      ],
+      "voucher_exclude": "music|icloud|arcade|tv\\+|fitness|news\\+|apple one|subscri|abonelik|üyelik|month|подписк",
+      "voucher_regex": "(\\d[\\d\\s]*)\\s*(?:tl|try|₺)",
+      "amount_option": "номинал|сумма|лир|tl|try|пополн",
+      "min_amount": 20,
+      "dry_run_env": "VOUCHER_DRY_RUN",
+      "dry_run_default": "0",
+      "max_cost_share": 1.0,
+      "max_codes": 5,
+      "confirm_before_code": true,
+      "stock_key": "appstore_tr",
+      "howto": "Как активировать:\n▪️ iPhone / iPad: App Store → значок профиля (вверху справа) → «Погасить подарочную карту или код» → «Ввести код вручную» → введите код.\n▪️ Mac: App Store → ваше имя (внизу слева) → «Погасить подарочную карту» → введите код.\n\n❗ Важно:\n• Код работает только на Apple ID региона Турция.\n• Сумма зачислится на баланс Apple ID в лирах (TRY).\n• Если код не активируется — напишите сюда в чат, менеджер поможет. Пожалуйста, не открывайте спор."
     }
   }
 }

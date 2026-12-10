@@ -2279,7 +2279,7 @@ def _g2_buy_code(invoice_id, idx, value, item):
         oid = data.get("order_id") or data.get("id")
         slot["order_id"] = oid
         save()
-        items = [str(c).strip() for c in data.get("delivery_items") or [] if str(c).strip()]
+        items = _g2_codes(data.get("delivery_items"))
         if str(data.get("status") or "").upper() == "COMPLETED" and items:
             return items, oid, None
     last = {"d": {}}
@@ -2292,7 +2292,7 @@ def _g2_buy_code(invoice_id, idx, value, item):
         return d.get("status")
 
     status = _poll(status_now, {"COMPLETED", "REFUNDED", "FAILED", "CANCELLED"}, label=f"Заказ {invoice_id} G2Bulk")
-    items = [str(c).strip() for c in last["d"].get("delivery_items") or [] if str(c).strip()]
+    items = _g2_codes(last["d"].get("delivery_items"))
     if status == "COMPLETED" and items:
         return items, oid, None
     if status == "COMPLETED":
@@ -2300,11 +2300,14 @@ def _g2_buy_code(invoice_id, idx, value, item):
     return [], oid, f"G2Bulk, заказ #{oid}: {status}" + (" (деньги вернулись на баланс)" if status == "REFUNDED" else "")
 
 
-def _g2_balance_line():
-    try:
-        return f"\n💰 Баланс G2Bulk: ${g2bulk.balance():.2f}"
-    except Exception:
-        return ""
+def _g2_codes(items):
+    """Коды из delivery_items G2Bulk (строки; «PIN=… - SERIAL=…» -> PIN)."""
+    out = []
+    for c in items or []:
+        c = str(c).strip()
+        if c:
+            out.extend(_code_from_text(c) or [c])
+    return out
 
 
 VOUCHER_CODE_PENALTY = 0.5   # $ «штрафа» за каждый лишний код: меньше кодов покупателю, если экономия копеечная
@@ -2333,10 +2336,27 @@ def _voucher_plan(total, by_value, max_codes, penalty=VOUCHER_CODE_PENALTY):
 
 
 def _looks_like_code(v):
-    """PSN и подобные: буквы/цифры с дефисами, без пробелов-фраз, дат, ссылок и почты."""
+    """PSN и подобные: буквы/цифры с дефисами, без пробелов-фраз, дат, ссылок и почты.
+    Код Apple (16 заглавных букв/цифр, бывает и без цифр) — тоже код."""
     return bool(6 <= len(v) <= 80 and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9\-_ ]*[A-Za-z0-9]", v)
-                and (re.search(r"\d", v) or "-" in v) and v.count(" ") <= 3
+                and (re.search(r"\d", v) or "-" in v or re.fullmatch(r"[A-Z0-9]{12,25}", v)) and v.count(" ") <= 3
                 and v.upper() not in EP_DONE | EP_FAILED)
+
+
+# «PIN=X3PLK7H827DQJH9K - SERIAL=EPY20912717021» (так EpinBy иногда отдаёт App Store): код — это PIN,
+# серийный номер покупателю для активации не нужен
+_PIN_RE = re.compile(r"\b(?:pin|code|key|redeem[_ ]?code|код)\s*[=:]\s*([A-Za-z0-9][A-Za-z0-9-]{5,}[A-Za-z0-9])", re.I)
+_SERIAL_RE = re.compile(r"\bserial\s*[=:]\s*([A-Za-z0-9-]{4,})", re.I)
+
+
+def _code_from_text(text):
+    """Коды из строки вида «PIN=… - SERIAL=…» (несколько — по строкам). -> [коды] или [] (не такой формат)."""
+    return _PIN_RE.findall(str(text or ""))
+
+
+def _serials(data):
+    """Серийные номера из ответа (для отчёта в группу)."""
+    return _SERIAL_RE.findall(json.dumps(data, ensure_ascii=False) if not isinstance(data, str) else data)
 
 
 _CODE_IN_TEXT = re.compile(r"(?<![A-Za-z0-9-])[A-Za-z0-9]{3,6}(?:-[A-Za-z0-9]{3,6}){2,5}(?![A-Za-z0-9-])")
@@ -2360,7 +2380,10 @@ def _voucher_codes(data):
             if not inside:
                 return
             v = value.strip().strip(".,;:!").strip()          # «B7T3-F8KK-NDLR .» -> «B7T3-F8KK-NDLR»
-            if _looks_like_code(v):
+            pins = _code_from_text(value)
+            if pins:                                          # «PIN=XXXX - SERIAL=YYYY» -> XXXX
+                found.extend(pins)
+            elif _looks_like_code(v):
                 found.append(v)
             else:
                 found.extend(_CODE_IN_TEXT.findall(value))   # код внутри текста: «Ваш код: XXXX-XXXX-XXXX»
@@ -2919,7 +2942,7 @@ def _deliver_voucher(invoice_id, product, info, resume=None):
         _set_status(invoice_id, stock_codes=held, buy_plan=buy)
 
     _set_status(invoice_id, status="in_progress", **({"buy_started": True} if buy else {}))
-    codes, done_orders, got, g2_orders = [e["code"] for e in held], [], [], []
+    codes, done_orders, got, g2_orders, serials = [e["code"] for e in held], [], [], [], []
     rec_now = _get_record(invoice_id) or {}
     g2_started = dict(rec_now.get("g2_buy") or {})    # коды, покупка которых уже начиналась в G2Bulk
     ep_started = dict(rec_now.get("ep_try") or {})    # … и в EpinBy (номер товара EpinBy)
@@ -3042,6 +3065,7 @@ def _deliver_voucher(invoice_id, product, info, resume=None):
                     f"Ответ EpinBy: {_voucher_raw(last['data'])}")
             return
         codes += got_codes
+        serials += _serials(last["data"])
         done_orders.append(str(order_id))
         got += [{"value": value if len(got_codes) == 1 else None, "code": c, "ep_order": str(order_id)}
                 for c in got_codes]
@@ -3066,6 +3090,8 @@ def _deliver_voucher(invoice_id, product, info, resume=None):
         cost = sum(float(it.get("price") or 0) for it in actual)
         ep_line = (f"\nКупил: {describe([], actual, cost)}" + (f"\nEpinBy: заказ #{', #'.join(done_orders)}"
                    if done_orders else "") + f"\nG2Bulk (запасной): заказ #{', #'.join(g2_orders)}")
+    if serials:
+        ep_line += f"\nСерийный номер карты (покупателю не отправлялся): {', '.join(serials)}"
     _notify(f"✅ Заказ {invoice_id} выдан автоматически: {title} {total} — код отправлен покупателю в чат "
             f"({', '.join(_mask(c) for c in codes)}).{src_line}{ep_line}"
             f"{margin_text(held, cost)}" + (_balance_line() if done_orders else "")

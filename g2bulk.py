@@ -155,6 +155,75 @@ def find_order_by_remark(game, remark):
     return None
 
 
+# ---------------------------------------------------------------- коды (подарочные карты: PSN, App Store…)
+# Отдельный раздел API: GET /products (без ключа), POST /products/{id}/purchase, GET /orders/{id}/delivery.
+
+_products_cache = {"ts": 0, "items": []}
+PRODUCTS_TTL = 60
+
+
+def products(fresh=False):
+    """Все товары-коды: [{id, title, category_title, unit_price, face_value, stock (-1 — без ограничений)}]."""
+    if not fresh and _products_cache["items"] and time.time() - _products_cache["ts"] < PRODUCTS_TTL:
+        return _products_cache["items"]
+    data = _request("GET", "/products", auth=False)
+    items = data.get("products") or data.get("data") or [] if isinstance(data, dict) else []
+    _products_cache.update(ts=time.time(), items=items)
+    return items
+
+
+def buy_product(product_id, quantity, description, key):
+    """Купить коды. -> {status: COMPLETED|PENDING, order_id, delivery_items|None, poll_url}."""
+    data = _request("POST", f"/products/{int(product_id)}/purchase",
+                    {"quantity": int(quantity), "description": description}, idem_key=key)
+    return data.get("order") if isinstance(data.get("order"), dict) and "delivery_items" in data["order"] else data
+
+
+def product_delivery(order_id):
+    """Коды заказа: {status: COMPLETED, delivery_items} | {status: PROCESSING} | {status: REFUNDED}."""
+    try:
+        return _request("GET", f"/orders/{order_id}/delivery")
+    except G2Error as e:
+        if e.http_status == 410:
+            return {"order_id": order_id, "status": "REFUNDED", "message": e.message}
+        raise
+
+
+def find_product_order(description, product_id=None):
+    """Заказ кодов с нашей подписью в истории G2Bulk (если бот упал сразу после покупки). -> заказ или None."""
+    params = {"search": description, "limit": 50}
+    if product_id:
+        params["product_id"] = int(product_id)
+    data = _request("GET", "/orders", params=params)
+    orders = data.get("orders") or data.get("data") or [] if isinstance(data, dict) else []
+    for o in orders:
+        if str(o.get("description") or "") == description:
+            return o
+    return None
+
+
+def search_products(query, limit=40):
+    """Поиск по кодам G2Bulk для команды /g2. -> текст."""
+    words = [w for w in str(query or "").lower().split() if w]
+    if not words:
+        return "Пример: /g2 playstation turkey"
+    try:
+        items = products(fresh=True)
+    except G2Error as e:
+        return f"❌ Каталог кодов G2Bulk не получен: {e.message[:150]}"
+    found = [it for it in items
+             if all(w in f"{it.get('title') or ''} {it.get('category_title') or ''}".lower() for w in words)]
+    lines = [f"🔎 G2Bulk (коды): «{query}» — найдено {len(found)}"]
+    for it in found[:limit]:
+        stock = it.get("stock")
+        st = "" if stock in (None, -1, "-1") else (" · ❌ нет в наличии" if str(stock) == "0" else f" · {stock} шт.")
+        lines.append(f"• {it.get('title')} [{it.get('category_title') or '—'}] — ${float(it.get('unit_price') or 0):.2f}"
+                     f"{st} (id {it.get('id')})")
+    if len(found) > limit:
+        lines.append(f"…и ещё {len(found) - limit}, уточните запрос")
+    return "\n".join(lines)
+
+
 # ---------------------------------------------------------------- пакеты
 
 def _norm(s):

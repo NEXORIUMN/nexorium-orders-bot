@@ -2066,13 +2066,14 @@ def _voucher_resend(invoice_id, rec):
     held = [e["code"] for e in rec.get("stock_codes") or [] if e.get("code")]
     got = {}
     for g in rec.get("got") or []:
-        if g.get("code"):
+        if g.get("code") and not g.get("g2_order"):
             got.setdefault(str(g.get("ep_order")), []).append(g["code"])
+    g2_codes = [g["code"] for g in rec.get("got") or [] if g.get("code") and g.get("g2_order")]
     ids = [str(x) for x in rec.get("ep_orders") or []] or re.findall(r"EpinBy #(\d+)", str(rec.get("error") or ""))
     buy = rec["buy_plan"] if rec.get("buy_plan") is not None else (rec.get("plan") or [])
-    if not ids and buy:
+    if not ids and buy and not g2_codes:
         return f"Заказ {invoice_id}: не знаю номер заказа EpinBy — возьмите код в кабинете EpinBy."
-    codes, raws = list(held), []
+    codes, raws = list(held) + g2_codes, []
     for oid in ids:
         if oid in got:
             codes += got[oid]
@@ -2087,7 +2088,7 @@ def _voucher_resend(invoice_id, rec):
         codes += found
         if not found:
             raws.append(f"#{oid}: {_voucher_raw(data)}")
-    need = len(held) + (len(buy) or len(ids))
+    need = len(held) + (len(buy) or (len(ids) + len(g2_codes)))
     if raws or len(codes) < need:
         return (f"Заказ {invoice_id}: код в ответе EpinBy всё ещё не распознан — отправьте вручную "
                 f"(или /tostock {invoice_id}, если покупателю код уже не нужен).\n" + "\n".join(raws))
@@ -2178,6 +2179,132 @@ def _voucher_catalog(product):
     for value in by_value:
         by_value[value].sort(key=lambda it: float(it.get("price") or 1e9))
     return by_value
+
+
+_G2_REGION_RE = re.compile(r"turk|türk|турц|\btr\b|\btry\b|\btl\b|₺", re.I)
+
+
+def _g2_voucher_catalog(product):
+    """Запасной поставщик кодов — G2Bulk (если в карточке g2_fallback): {номинал: [товары по возрастанию цены]}.
+    Товары приводятся к виду EpinBy: {id, name, price, _src: "g2"}."""
+    if not product.get("g2_fallback") or not g2bulk.KEY:
+        return {}
+    words = [w.lower() for w in product.get("g2_match") or product.get("voucher_match", [])]
+    ex_src = product.get("g2_exclude") or product.get("voucher_exclude")
+    exclude = re.compile(ex_src, re.I) if ex_src else None
+    rx = re.compile(product.get("voucher_regex") or r"(\d[\d\s]*)\s*(?:tl|try|₺)", re.I)
+    by_value = {}
+    for it in g2bulk.products():
+        title = str(it.get("title") or "")
+        text = f"{it.get('category_title') or ''} {title}"
+        low = text.lower()
+        if not all(any(v in low for v in w.split("|")) for w in words):
+            continue
+        if exclude and exclude.search(text):
+            continue
+        stock = it.get("stock")
+        if stock is not None and str(stock).lstrip("-").isdigit() and int(stock) == 0:
+            continue
+        m = rx.search(title)
+        value = int(re.sub(r"\D", "", m.group(1))) if m else None
+        if not value:   # номинал без валюты в названии — только если регион виден по названию/категории
+            fv = re.sub(r"[^\d.]", "", str(it.get("face_value") or "")).split(".")[0]
+            if fv.isdigit() and _G2_REGION_RE.search(text):
+                value = int(fv)
+        if not value:
+            continue
+        by_value.setdefault(value, []).append({"id": it.get("id"), "name": title, "_src": "g2",
+                                               "price": float(it.get("unit_price") or 1e9)})
+    for value in by_value:
+        by_value[value].sort(key=lambda it: float(it.get("price") or 1e9))
+    return by_value
+
+
+def _g2_voucher_catalog_safe(product):
+    try:
+        return _g2_voucher_catalog(product), None
+    except Exception as e:
+        return {}, _hide(e)[:120]
+
+
+def _g2_buy_code(invoice_id, idx, value, item):
+    """Купить один код в G2Bulk. Покупка помечается в журнале ДО запроса: после перезапуска бот найдёт тот же
+    заказ (ключ идемпотентности G2Bulk живёт 30 мин, дальше — поиск по подписи в истории), без второй покупки.
+    -> (коды, номер заказа G2Bulk, ошибка)."""
+    desc = f"ggsel-{invoice_id}-v{idx}-{value}"
+    key = g2bulk.idem_key("voucher", invoice_id, idx, value)
+    g2 = dict((_get_record(invoice_id) or {}).get("g2_buy") or {})
+    slot = dict(g2.get(str(idx)) or {})
+    pid = slot.get("product_id") or (item or {}).get("id")
+
+    def save():
+        g2[str(idx)] = slot
+        _set_status(invoice_id, g2_buy=g2)
+
+    oid = slot.get("order_id")
+    if not oid and slot.get("started"):
+        try:
+            found = g2bulk.find_product_order(desc, pid)
+        except g2bulk.G2Error as e:
+            return [], None, f"не смог проверить историю G2Bulk ({e.message[:100]})"
+        if found:
+            oid = found.get("id")
+            slot["order_id"] = oid
+            save()
+        elif time.time() - float(slot["started"]) > 25 * 60:
+            return [], None, (f"покупка кода в G2Bulk начиналась, но заказ «{desc}» не найден в истории — "
+                              f"проверьте кабинет G2Bulk, повторно не покупаю")
+    if not oid:
+        if not pid:
+            return [], None, "нет товара G2Bulk для этого номинала"
+        slot.update(started=slot.get("started") or time.time(), product_id=pid, desc=desc)
+        save()
+        data, err, network = None, "нет ответа", True
+        for attempt in range(6):
+            try:
+                data = g2bulk.buy_product(pid, 1, desc, key)
+                break
+            except g2bulk.G2Error as e:
+                err, network = e.message, e.network
+                if not e.network:
+                    if e.no_money:
+                        _notify("💸 На балансе G2Bulk не хватает денег! Пополните баланс.")
+                    break
+                time.sleep(min(5 * 2 ** attempt, 60))
+        if data is None:
+            if not network:   # G2Bulk точно не принял заказ — отметку снимаем
+                slot.pop("started", None)
+                save()
+            return [], None, f"G2Bulk не принял заказ: {err[:150]}"
+        oid = data.get("order_id") or data.get("id")
+        slot["order_id"] = oid
+        save()
+        items = [str(c).strip() for c in data.get("delivery_items") or [] if str(c).strip()]
+        if str(data.get("status") or "").upper() == "COMPLETED" and items:
+            return items, oid, None
+    last = {"d": {}}
+
+    def status_now():
+        d = g2bulk.product_delivery(oid) or {}
+        last["d"] = d
+        if d.get("delivery_items"):
+            return "COMPLETED"
+        return d.get("status")
+
+    status = _poll(status_now, {"COMPLETED", "REFUNDED", "FAILED", "CANCELLED"}, label=f"Заказ {invoice_id} G2Bulk")
+    items = [str(c).strip() for c in last["d"].get("delivery_items") or [] if str(c).strip()]
+    if status == "COMPLETED" and items:
+        return items, oid, None
+    if status == "COMPLETED":
+        return [], oid, f"G2Bulk выполнил заказ #{oid}, но кода в ответе нет"
+    return [], oid, f"G2Bulk, заказ #{oid}: {status}" + (" (деньги вернулись на баланс)" if status == "REFUNDED" else "")
+
+
+def _g2_balance_line():
+    try:
+        return f"\n💰 Баланс G2Bulk: ${g2bulk.balance():.2f}"
+    except Exception:
+        return ""
 
 
 VOUCHER_CODE_PENALTY = 0.5   # $ «штрафа» за каждый лишний код: меньше кодов покупателю, если экономия копеечная
@@ -2645,12 +2772,20 @@ def _deliver_voucher(invoice_id, product, info, resume=None):
               if early is not None else "")
     if not resume:
         paid_usd, paid_kind = _steam_paid_usd(info)
+    ep_err = None
     try:
         by_value = _voucher_catalog(product)
     except Exception as e:
+        by_value, ep_err = {}, _hide(e)[:150]
+    # запасной поставщик: номиналы, которых нет в наличии у EpinBy, берём в G2Bulk
+    g2_by, g2_err = _g2_voucher_catalog_safe(product)
+    for v, its in g2_by.items():
+        by_value.setdefault(v, its)
+    if not by_value and ep_err:
         _set_status(invoice_id, status="manual", error="каталог EpinBy не получен")
-        _notify(f"❗ Заказ {invoice_id}: {title} — каталог кодов EpinBy не получен ({_hide(e)[:150]}). "
-                f"Выдайте вручную." + warned + _balance_line())
+        _notify(f"❗ Заказ {invoice_id}: {title} — каталог кодов EpinBy не получен ({ep_err})"
+                + (f", в G2Bulk тоже нет ({g2_err})" if product.get("g2_fallback") else "")
+                + ". Выдайте вручную." + warned + _balance_line())
         return
     if not plan:
         plan = _voucher_plan(total, by_value, max_codes)
@@ -2660,8 +2795,9 @@ def _deliver_voucher(invoice_id, product, info, resume=None):
                 plan = sorted((int(e["value"]) for e in s_used), reverse=True)
         if not plan:
             have = ", ".join(str(v) for v in sorted(by_value)) or "нет"
+            where = "EpinBy и G2Bulk" if product.get("g2_fallback") else "EpinBy"
             _set_status(invoice_id, status="manual", error=f"нет номинала {total}")
-            _notify(f"❗ Заказ {invoice_id}: {title} {total} — нет подходящих кодов в EpinBy "
+            _notify(f"❗ Заказ {invoice_id}: {title} {total} — нет подходящих кодов в {where} "
                     f"(в наличии номиналы: {have}). Выдайте вручную." + warned + _balance_line())
             return
         _set_status(invoice_id, status="new", amount=total, plan=plan, paid_usd=paid_usd, paid_kind=paid_kind)
@@ -2680,10 +2816,11 @@ def _deliver_voucher(invoice_id, product, info, resume=None):
         picks = [] if miss else [by_value[v][0] for v in buy]
         return miss, picks, sum(float(it.get("price") or 0) for it in picks)
 
+    sold_out = "EpinBy и G2Bulk" if product.get("g2_fallback") else "EpinBy"
     missing, picks, cost = priced(buy)
     if missing:
         _set_status(invoice_id, status="manual", error=f"нет номинала {missing}")
-        _notify(f"❗ Заказ {invoice_id}: {title} — коды {missing} закончились в EpinBy. Выдайте вручную." + warned)
+        _notify(f"❗ Заказ {invoice_id}: {title} — коды {missing} закончились в {sold_out}. Выдайте вручную." + warned)
         return
 
     def describe(held, picks, cost):
@@ -2691,7 +2828,8 @@ def _deliver_voucher(invoice_id, product, info, resume=None):
         if held:
             parts.append(f"из запаса {' + '.join(str(e['value']) for e in held)} {unit} (уже оплачены)")
         if picks:
-            parts.append(" + ".join(f"«{it.get('name')}» ${float(it.get('price') or 0):.2f}" for it in picks)
+            parts.append(" + ".join(f"«{it.get('name')}»{' (G2Bulk)' if it.get('_src') == 'g2' else ''} "
+                                    f"${float(it.get('price') or 0):.2f}" for it in picks)
                          + f" = ${cost:.2f}")
         return "; ".join(parts) or "—"
 
@@ -2704,6 +2842,12 @@ def _deliver_voucher(invoice_id, product, info, resume=None):
     # max_cost_usd_by_value {"10": 1.0}: дешёвый номинал выдаём всегда, даже в минус, —
     # лишь бы код стоил не больше $1 (страховка от ошибки цены у поставщика)
     cap = (product.get("max_cost_usd_by_value") or {}).get(str(total))
+
+    def cost_ok(c):
+        if cap is not None:
+            return c <= float(cap)
+        return not (paid_usd and c > paid_usd * share)
+
     if cap is not None and cost > float(cap):
         _set_status(invoice_id, status="manual", error="себестоимость выше предела")
         _notify(f"❗ Заказ {invoice_id}: {title} {total} — коды стоят ${cost:.2f} в EpinBy, а предел для этого "
@@ -2757,18 +2901,60 @@ def _deliver_voucher(invoice_id, product, info, resume=None):
             missing, picks, cost = priced(buy)
             if missing:
                 _set_status(invoice_id, status="manual", error=f"нет номинала {missing}")
-                _notify(f"❗ Заказ {invoice_id}: {title} — коды {missing} закончились в EpinBy. Выдайте вручную.")
+                _notify(f"❗ Заказ {invoice_id}: {title} — коды {missing} закончились в {sold_out}. Выдайте вручную.")
                 return
             listing = describe(held, picks, cost)
         held = [{"value": int(e["value"]), "code": e["code"], "src": e.get("src", "")} for e in held]
         _set_status(invoice_id, stock_codes=held, buy_plan=buy)
 
     _set_status(invoice_id, status="in_progress", **({"buy_started": True} if buy else {}))
-    codes, done_orders, got = [e["code"] for e in held], [], []
+    codes, done_orders, got, g2_orders = [e["code"] for e in held], [], [], []
+    rec_now = _get_record(invoice_id) or {}
+    g2_started = dict(rec_now.get("g2_buy") or {})    # коды, покупка которых уже начиналась в G2Bulk
+    ep_started = dict(rec_now.get("ep_try") or {})    # … и в EpinBy (номер товара EpinBy)
+
+    actual = list(picks)   # что купили на самом деле (для отчёта): G2Bulk вместо EpinBy и т. п.
+
+    def take_g2(idx, value, item, why=None):
+        """Купить код в G2Bulk. -> True, если код получен (иначе заказ уже ушёл в ручную выдачу)."""
+        nonlocal codes, got
+        if item:
+            actual[idx] = item
+        if why:
+            _notify(f"↪️ Заказ {invoice_id}: {title} — {why}. Беру код {value} в G2Bulk"
+                    + (f" («{item.get('name')}», ${float(item.get('price') or 0):.2f})." if item else "."))
+        got_codes, g2_oid, err = _g2_buy_code(invoice_id, idx, value, item)
+        if not got_codes:
+            _set_status(invoice_id, status="manual", error=f"G2Bulk: {err}"[:300])
+            got_line = f"\nУже получены коды: {', '.join(codes)}" if codes else ""
+            _notify(f"❗ Заказ {invoice_id}: {title} {total} — код {value} не получен: {err}.{got_line}\n"
+                    f"Доделайте вручную." + _g2_balance_line())
+            return False
+        codes += got_codes
+        g2_orders.append(str(g2_oid))
+        got += [{"value": value if len(got_codes) == 1 else None, "code": c, "g2_order": str(g2_oid)}
+                for c in got_codes]
+        _set_status(invoice_id, got=got, g2_orders=list(g2_orders))
+        return True
+
+    def g2_instead(value, item):
+        """Товар G2Bulk на замену коду EpinBy, если цена укладывается в пределы. -> товар или None."""
+        alt = (g2_by.get(value) or [None])[0]
+        if not alt:
+            return None
+        new_cost = cost - float(item.get("price") or 0) + float(alt.get("price") or 0)
+        return alt if cost_ok(new_cost) else None
+
     for idx, (value, item) in enumerate(zip(buy, picks)):
-        pid = int(item["id"])
+        if str(idx) in g2_started or (item.get("_src") == "g2" and str(idx) not in ep_started):
+            if not take_g2(idx, value, (g2_by.get(value) or [None])[0] if str(idx) in g2_started else item):
+                return
+            continue
+        pid = int(ep_started.get(str(idx)) or item["id"])   # после перезапуска — тот же товар EpinBy
+        ep_started[str(idx)] = pid
+        _set_status(invoice_id, ep_try=dict(ep_started))
         key = f"ggsel-{invoice_id}-v{idx}-{value}"   # тот же ключ после перезапуска — тот же заказ, без дубля
-        order = None
+        order, net_fail = None, False
         for attempt in range(NET_RETRIES):
             try:
                 order = epinby_post("/order", {"product_id": pid, "qty": 1}, idem_key=key)
@@ -2777,11 +2963,18 @@ def _deliver_voucher(invoice_id, product, info, resume=None):
                 if e.code == "INSUFFICIENT_FUNDS":
                     _notify("💸 На балансе EpinBy не хватает денег! Пополните баланс.")
                 err = f"{e.code} {e.message}"
+                net_fail = False
                 break
             except Exception as e:
                 err = f"сеть: {_hide(e)[:150]}"
+                net_fail = True
                 time.sleep(min(5 * 2 ** attempt, 120))
         if order is None:
+            alt = None if net_fail else g2_instead(value, item)   # обрыв связи — заказ мог пройти, не дублируем
+            if alt:
+                if not take_g2(idx, value, alt, f"EpinBy не принял заказ кода {value} ({err[:80]})"):
+                    return
+                continue
             _set_status(invoice_id, status="manual", error=err[:300])
             got_line = f"\nУже получены коды: {', '.join(codes)}" if codes else ""
             _notify(f"❗ Заказ {invoice_id}: {title} {total} — EpinBy не принял заказ кода {value}: {err}."
@@ -2797,6 +2990,11 @@ def _deliver_voucher(invoice_id, product, info, resume=None):
 
         status = _poll(status_now, EP_DONE | EP_FAILED, label=f"Заказ {invoice_id}")
         if status not in EP_DONE:
+            alt = g2_instead(value, item) if status in EP_FAILED else None   # TIMEOUT — EpinBy ещё может выдать
+            if alt:
+                if not take_g2(idx, value, alt, f"EpinBy #{order_id} (код {value}): {status}"):
+                    return
+                continue
             _set_status(invoice_id, status="manual", error=f"EpinBy #{order_id}: {status}")
             got_line = f"\nУже получены коды: {', '.join(codes)}" if codes else ""
             _notify(f"❗ Заказ {invoice_id}: {title} {total} — EpinBy #{order_id} (код {value}): статус {status}."
@@ -2834,9 +3032,14 @@ def _deliver_voucher(invoice_id, product, info, resume=None):
         src_line = (f"\nИз запаса: {items}"
                     + (f" (куплены для заказа {', '.join(srcs)})" if srcs else ""))
     ep_line = f"\nEpinBy: {describe([], picks, cost)}, заказ #{', #'.join(done_orders)}" if done_orders else ""
+    if g2_orders:
+        cost = sum(float(it.get("price") or 0) for it in actual)
+        ep_line = (f"\nКупил: {describe([], actual, cost)}" + (f"\nEpinBy: заказ #{', #'.join(done_orders)}"
+                   if done_orders else "") + f"\nG2Bulk (запасной): заказ #{', #'.join(g2_orders)}")
     _notify(f"✅ Заказ {invoice_id} выдан автоматически: {title} {total} — код отправлен покупателю в чат "
             f"({', '.join(_mask(c) for c in codes)}).{src_line}{ep_line}"
-            f"{margin_text(held, cost)}" + (_balance_line() if done_orders else ""))
+            f"{margin_text(held, cost)}" + (_balance_line() if done_orders else "")
+            + (_g2_balance_line() if g2_orders else ""))
 
 
 # ---------------------------------------------------------------- ключи PacketUP HUB: Fortnite Crew и т.п.
@@ -3304,6 +3507,17 @@ def _voucher_startup_report():
             have = ", ".join(f"{v} (${float(its[0].get('price') or 0):.2f})" for v, its in sorted(by_value.items()))
             lines.append(f"🎟 {product.get('title', key)}{' (карточка ' + key + ')' if key.isdigit() else ''}: "
                          f"{mode}; коды в EpinBy: {have or 'нет в наличии'}")
+            if product.get("g2_fallback"):
+                g2_by, g2_err = _g2_voucher_catalog_safe(product)
+                if g2_err:
+                    lines.append(f"   ↪️ запасной G2Bulk: каталог не получен ({g2_err})")
+                elif not g2bulk.KEY:
+                    lines.append("   ↪️ запасной G2Bulk: нет G2BULK_API_KEY — запасной поставщик не работает")
+                else:
+                    g2_have = ", ".join(f"{v} (${float(its[0].get('price') or 0):.2f})" for v, its in sorted(g2_by.items()))
+                    lines.append(f"   ↪️ запасной G2Bulk: {g2_have or 'подходящих кодов нет'}")
+                for v, its in g2_by.items():
+                    by_value.setdefault(v, its)
             if key.isdigit():
                 lines.append(voucher_card_check(key, product, by_value))
         except Exception as e:
@@ -3342,9 +3556,10 @@ def voucher_card_check(card_id, product, by_value=None):
             if plan:
                 cost = sum(float(by_value[x][0].get("price") or 0) for x in plan)
                 parts = f" ({' + '.join(map(str, plan))})" if len(plan) > 1 else ""
-                rows.append(f"✅ {n}{parts} ${cost:.2f}")
+                g2 = " G2Bulk" if any(by_value[x][0].get("_src") == "g2" for x in plan) else ""
+                rows.append(f"✅ {n}{parts} ${cost:.2f}{g2}")
             else:
-                rows.append(f"❌ {n} — нет в EpinBy")
+                rows.append(f"❌ {n} — нет в EpinBy" + (" и G2Bulk" if product.get("g2_fallback") else ""))
     if not rows:
         return (f"   ⚠️ в карточке {card_id} не нашёл вариантов с номиналом "
                 f"(опции: {[str(o.get('label') or o.get('name')) for o in data.get('options') or []]})")

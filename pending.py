@@ -69,6 +69,7 @@ COMMANDS_STOCKDEL = ("stockdel",)
 COMMANDS_TOSTOCK = ("tostock",)
 COMMANDS_PROMO = ("promo", "промо")
 COMMANDS_CREW = ("crew", "крю", "отряд")
+COMMANDS_G2 = ("g2", "g2bulk")
 
 
 def _chat_text(inv):
@@ -824,6 +825,7 @@ HELP = (
     "покупателю инструкцию (/crew 12345678 2 — два ключа). Нет в наличии — бот пробует снова до часа; "
     "/crew 12345678 стоп — остановить\n"
     "/pup fortnite crew — поиск в каталоге PacketUP HUB, без покупки\n"
+    "/g2 playstation turkey — поиск кодов в G2Bulk (запасной поставщик PSN и App Store), без покупки\n"
     "/fncheck FNCREW-XXXX-XXXX-XXXX — статус ключа на bypriceactivate.pro (зачислен или нет)\n"
     "/epinorder 145018 — заказ EpinBy: статус и что бот видит в поле с кодом\n"
     "/stock — запас кодов: купленные, но не отправленные (новые заказы берут код отсюда)\n"
@@ -930,6 +932,7 @@ def _handle_message(msg):
              or cmd in COMMANDS_CODE or cmd in COMMANDS_CHAT or cmd in COMMANDS_PUP or cmd in COMMANDS_FNCHECK
              or cmd in COMMANDS_EPORDER or cmd in COMMANDS_STOCK or cmd in COMMANDS_STOCKADD
              or cmd in COMMANDS_STOCKDEL or cmd in COMMANDS_TOSTOCK or cmd in COMMANDS_PROMO or cmd in COMMANDS_CREW
+             or cmd in COMMANDS_G2
              or cmd in ("start", "help"))
     if not known:
         return
@@ -1011,6 +1014,16 @@ def _handle_message(msg):
                 text = f"❌ /fncheck: ошибка {_hide(e)[:200]}"
             _send(chat_id, html.escape(text)[:4000], reply_to=msg.get("message_id"))
         threading.Thread(target=work_fn, daemon=True).start()
+        return
+    if cmd in COMMANDS_G2:
+        def work_g2():
+            import g2bulk
+            try:
+                text = g2bulk.search_products(args)
+            except Exception as e:
+                text = f"❌ /g2: ошибка {_hide(e)[:200]}"
+            _send(chat_id, html.escape(text)[:4000], reply_to=msg.get("message_id"))
+        threading.Thread(target=work_g2, daemon=True).start()
         return
     if cmd in COMMANDS_PUP:
         def work_pup():

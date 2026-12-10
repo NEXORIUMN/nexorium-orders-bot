@@ -858,7 +858,7 @@ def _stock_command(cmd, args):
         word = parts.pop(0).lower()
         # «psn_us», «psnus», «psn us», «psn сша», «appstore»: точное имя, имя без «_», регион вторым словом
         alias = {"сша": "us", "usa": "us", "америка": "us", "турция": "tr", "turkey": "tr", "индия": "in",
-                 "india": "in"}
+                 "india": "in", "россия": "ru", "рф": "ru", "russia": "ru"}
         if parts and not parts[0].isdigit():
             word = word + "_" + alias.get(parts[0].lower(), parts[0].lower())
             parts.pop(0)

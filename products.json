@@ -802,6 +802,34 @@
       "stock_key": "psn_in",
       "g2_fallback": true,
       "howto": "Как активировать:\n▪️ PS5: PlayStation Store → «…» (три точки вверху) → «Активировать код» → введите код.\n▪️ PS4: PlayStation Store → «Активировать коды» (внизу меню слева).\n▪️ С компьютера или телефона: store.playstation.com → войдите в аккаунт → значок профиля → «Активировать коды».\n\n❗ Важно:\n• Код работает только на аккаунте PSN региона Индия.\n• Сумма зачислится на кошелёк аккаунта в рупиях (INR).\n• Если кодов несколько — активируйте все по очереди, суммы сложатся.\n• Если код не активируется — напишите сюда в чат, менеджер поможет. Пожалуйста, не открывайте спор."
+    },
+    "105435064": {
+      "_comment": "Карточка «App Store Россия» на GGSel — коды App Store & iTunes (рубли): EpinBy первым, G2Bulk запасным, как App Store Турция: предупреждение о видеозаписи, код после «Готов». Регион — Russia/RU/Россия или рубли (RUB/₽/руб) в названии кода. Доплата GGSel «(+550 RUB)» в варианте номиналом не считается. Самый маленький номинал карточки — допускается в минус (loss_ok_min_variant).",
+      "title": "App Store Россия",
+      "card_name": "Подарочная карта App Store (Россия)",
+      "store_name": "App Store",
+      "unit": "₽",
+      "kind": "epinby_voucher",
+      "voucher_match": [
+        "app store|appstore|apple|itunes"
+      ],
+      "voucher_match_re": [
+        "\\b(russia|russian|ru|rus|рф|россия|россии)\\b|₽|\\brub\\b|руб"
+      ],
+      "voucher_exclude": "music|icloud|arcade|tv\\+|fitness|news\\+|apple one|subscri|month|подписк|музык|turk|türk|турц|\\btl\\b|\\btry\\b|₺|usa|\\bus\\b|\\$|usd|india|₹|\\binr\\b|kazakh|казах|kzt|ukrain|украин|uah|\\beur\\b|€|europe|\\buk\\b|gbp|£",
+      "voucher_regex": "(?<![\\d.,])(\\d[\\d\\s.,]*\\d|\\d)\\s*(?:₽|руб|rub\\b|р\\.?(?![а-яa-z]))|(?:₽|\\brub)\\s*(\\d[\\d\\s.,]*\\d|\\d)",
+      "amount_regex": "(?<![\\d.,])(\\d[\\d\\s.,]*\\d|\\d)\\s*(?:₽|руб|rub\\b|р\\.?(?![а-яa-z]))|(?:₽|\\brub)\\s*(\\d[\\d\\s.,]*\\d|\\d)",
+      "amount_option": "номинал|сумма|руб|пополн",
+      "min_amount": 100,
+      "dry_run_env": "VOUCHER_DRY_RUN",
+      "dry_run_default": "0",
+      "max_cost_share": 1.0,
+      "loss_ok_min_variant": 2.0,
+      "max_codes": 5,
+      "confirm_before_code": true,
+      "stock_key": "appstore_ru",
+      "g2_fallback": true,
+      "howto": "Как активировать:\n▪️ iPhone / iPad: App Store → значок профиля (вверху справа) → «Погасить подарочную карту или код» → «Ввести код вручную» → введите код.\n▪️ Mac: App Store → ваше имя (внизу слева) → «Погасить подарочную карту» → введите код.\n\n❗ Важно:\n• Код работает только на Apple ID региона Россия.\n• Сумма зачислится на баланс Apple ID в рублях.\n• Если код не активируется — напишите сюда в чат, менеджер поможет. Пожалуйста, не открывайте спор."
     }
   }
 }

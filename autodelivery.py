@@ -2154,9 +2154,17 @@ def _plain_amount(text):
     return int(re.sub(r"\s", "", m.group(0))) if m else None
 
 
+_PRICE_MOD_RE = re.compile(r"\(\s*[+\-−]\s*[\d\s.,]+\s*(?:rub|руб\.?|₽|р\.?|usd|\$|eur|€)?\s*\)", re.I)
+
+
+def _strip_price_mod(text):
+    """«500 ₽ (+550 RUB)» -> «500 ₽»: доплата GGSel в скобках — не номинал (важно для рублёвых карточек)."""
+    return _PRICE_MOD_RE.sub("", str(text or "")).strip()
+
+
 def _voucher_amount(product, info):
     """Сколько лир (или единиц) нужно выдать. -> (сумма, откуда) или (None, причина)."""
-    options = _options(info or {})
+    options = [(n, _strip_price_mod(v)) for n, v in _options(info or {})]
     rx = _amount_rx(product)
     texts = []
     if product.get("amount_option"):
@@ -3653,7 +3661,7 @@ def _card_values(card_id, product):
         for v in opt.get("variants") or []:
             if str(v.get("visible", 1)) == "0":
                 continue
-            text = str(v.get("text") or v.get("value") or "")
+            text = _strip_price_mod(v.get("text") or v.get("value") or "")
             n = _rx_int(_amount_rx(product).search(text)) or (_plain_amount(text) if is_amount else None)
             if n:
                 values.add(n)
@@ -3685,7 +3693,7 @@ def voucher_card_check(card_id, product, by_value=None):
             continue
         is_amount = _option_name_match(label, product.get("amount_option", ""))
         for v in variants:
-            text = str(v.get("text") or v.get("value") or "")
+            text = _strip_price_mod(v.get("text") or v.get("value") or "")
             n = _rx_int(_amount_rx(product).search(text)) or (_plain_amount(text) if is_amount else None)
             if not n:
                 continue

@@ -1811,6 +1811,9 @@ def _deliver_single(invoice_id, product, info, resume=None):
         product = _config.get("ggsel_products", {}).get(resume["single_key"]) or product
     if not resume and product.get("item_option"):
         item_text = _find_option(_options(info or {}), product["item_option"])
+        card = str((_get_record(invoice_id) or {}).get("product_id") or "")
+        if _loss_first(product) and _is_first_variant(card, product["item_option"], item_text):
+            _set_status(invoice_id, first_pos=True)
         key, picked, err = _single_pick(product, item_text)
         if err:
             _set_status(invoice_id, status="manual", error=err)
@@ -1880,8 +1883,11 @@ def _deliver_single(invoice_id, product, info, resume=None):
         except Exception as e:
             print(f"Заказ {invoice_id}: проверка игрока не удалась ({_hide(e)[:120]}), продолжаю")
 
-    # защита от убытка
-    if paid_usd and price and price > paid_usd * float(product.get("max_cost_share", 1.0)):
+    # защита от убытка (первая позиция карточки продаётся в минус намеренно — до loss× от оплаты)
+    share = float(product.get("max_cost_share", 1.0))
+    if (_get_record(invoice_id) or {}).get("first_pos"):
+        share = max(share, _loss_first(product))
+    if paid_usd and price and price > paid_usd * share:
         _set_status(invoice_id, status="manual", error="себестоимость выше оплаты")
         _notify(f"❗ Заказ {invoice_id}: {title} — «{ep_name}» стоит ${price:.2f} в EpinBy, а наша {paid_kind} "
                 f"≈ ${paid_usd:.2f}. Не покупаю (был бы минус), выдайте вручную.")
@@ -2821,6 +2827,11 @@ def _voucher_warn(invoice_id, product, total):
 
 
 def _deliver_voucher(invoice_id, product, info, resume=None):
+    product = _resolve_unit(product, (_get_record(invoice_id) or {}).get("config_key"))
+    return _deliver_voucher_main(invoice_id, product, info, resume)
+
+
+def _deliver_voucher_main(invoice_id, product, info, resume=None):
     title = product.get("title", "Код")
     dry = _mix_dry(product)
     max_codes = int(product.get("max_codes", 5))
@@ -2922,11 +2933,11 @@ def _deliver_voucher(invoice_id, product, info, resume=None):
     # выдавать, пока себестоимость не больше 2× выплаты (страховка от ошибки цены у поставщика)
     share = float(product.get("max_cost_share", 1.0))
     share = float((product.get("cost_share_by_value") or {}).get(str(total), share))
-    # loss_ok_min_variant: 2.0 — самый маленький номинал карточки продаётся в минус намеренно
-    if product.get("loss_ok_min_variant") and str(total) not in (product.get("cost_share_by_value") or {}):
+    # первая (самая маленькая) позиция карточки продаётся в минус намеренно — выдаём до loss× от оплаты
+    if _loss_first(product) and str(total) not in (product.get("cost_share_by_value") or {}):
         card = str((_get_record(invoice_id) or {}).get("config_key") or "")
         if card.isdigit() and total == _card_min_value(card, product):
-            share = max(share, float(product["loss_ok_min_variant"]))
+            share = max(share, _loss_first(product))
     # max_cost_usd_by_value {"10": 1.0}: дешёвый номинал выдаём всегда, даже в минус, —
     # лишь бы код стоил не больше $1 (страховка от ошибки цены у поставщика)
     cap = (product.get("max_cost_usd_by_value") or {}).get(str(total))
@@ -3610,8 +3621,10 @@ def _voucher_startup_report():
     if any(k.isdigit() for k in keys):
         keys = [k for k in keys if k.isdigit()]   # запасные настройки «по названию» не показываем
     for key in keys:
-        product = _config["ggsel_products"][key]
+        product = _resolve_unit(_config["ggsel_products"][key], key)
         mode = "🧪 тест" if _mix_dry(product) else "🟢 боевой"
+        if product.get("_unit_name"):
+            mode += f", номиналы в {product['_unit_name']}"
         try:
             by_value = _voucher_catalog(product)
             have = ", ".join(f"{v} (${float(its[0].get('price') or 0):.2f})" for v, its in sorted(by_value.items()))
@@ -3642,11 +3655,12 @@ def _voucher_startup_report():
 
 
 _card_values_cache = {}
+_card_data_cache = {}
 
 
-def _card_values(card_id, product):
-    """Номиналы вариантов карточки GGSel (через API продавца, кэш 10 мин). -> отсортированный список."""
-    hit = _card_values_cache.get(str(card_id))
+def _card_data(card_id):
+    """Описание карточки GGSel (варианты опций) через API продавца, кэш 10 мин; если GGSel не ответил — последнее известное."""
+    hit = _card_data_cache.get(str(card_id))
     if hit and time.time() - hit[0] < 600:
         return hit[1]
     fn = _hooks.get("product_data")
@@ -3654,6 +3668,65 @@ def _card_values(card_id, product):
         data = fn(card_id) if fn else None
     except Exception:
         data = None
+    if data:
+        _card_data_cache[str(card_id)] = (time.time(), data)
+        return data
+    return hit[1] if hit else None
+
+
+def _loss_first(product):
+    """Во сколько раз код/товар первой позиции карточки может быть дороже оплаты (первая позиция продаётся в минус
+    намеренно). Карточка: loss_ok_min_variant; иначе общее loss_ok_first_position в products.json; 0 — запрещено."""
+    v = product.get("loss_ok_min_variant")
+    if v is None:
+        v = (_config or {}).get("loss_ok_first_position")
+    try:
+        return float(v or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _norm_variant(text):
+    return re.sub(r"[\s💎]+", "", _strip_price_mod(text).lower())
+
+
+def _is_first_variant(card_id, option_keyword, text):
+    """Выбран ли в заказе первый вариант опции карточки (первая позиция — в минус намеренно)."""
+    data = _card_data(card_id) if str(card_id or "").isdigit() else None
+    for opt in (data or {}).get("options") or []:
+        label = str(opt.get("label") or opt.get("name") or "")
+        if not _option_name_match(label, option_keyword):
+            continue
+        vis = [v for v in opt.get("variants") or [] if str(v.get("visible", 1)) != "0"]
+        if len(vis) >= 2:
+            first = _norm_variant(vis[0].get("text") or vis[0].get("value") or "")
+            return bool(first) and first == _norm_variant(text)
+    return False
+
+
+def _resolve_unit(product, card_id):
+    """Единицы номинала по вариантам карточки (unit_options): «800 Robux» — Robux, «$10» — доллары.
+    -> копия настроек с нужными amount_regex / voucher_regex / unit."""
+    opts = product.get("unit_options")
+    if not opts:
+        return product
+    texts = []
+    data = _card_data(card_id) if str(card_id or "").isdigit() else None
+    for opt in (data or {}).get("options") or []:
+        texts += [str(v.get("text") or v.get("value") or "") for v in opt.get("variants") or []]
+    blob = " ".join(_strip_price_mod(t) for t in texts)
+    pick = next((o for o in opts if blob and re.search(o["detect"], blob, re.I)), opts[0])
+    out = dict(product)
+    out.update(amount_regex=pick["regex"], voucher_regex=pick["regex"], unit=pick["unit"], _unit_name=pick["unit"])
+    return out
+
+
+def _card_values(card_id, product):
+    """Номиналы вариантов карточки GGSel (через API продавца, кэш 10 мин). -> отсортированный список."""
+    hit = _card_values_cache.get(str(card_id))
+    if hit and time.time() - hit[0] < 600:
+        return hit[1]
+    data = _card_data(card_id)
     values = set()
     for opt in (data or {}).get("options") or []:
         label = str(opt.get("label") or opt.get("name") or "")
@@ -3679,6 +3752,7 @@ def _card_min_value(card_id, product):
 
 
 def voucher_card_check(card_id, product, by_value=None):
+    product = _resolve_unit(product, card_id)
     """Каждый вариант номинала в карточке GGSel -> найдётся ли код в EpinBy и почём."""
     fn = _hooks.get("product_data")
     data = fn(card_id) if fn else None
@@ -3716,10 +3790,10 @@ def voucher_card_check(card_id, product, by_value=None):
             f"{v} — ${p:.2f}{' G2Bulk' if by_value[v][0].get('_src') == 'g2' else ''}{' ★' if p <= best + 1e-9 else ''}"
             for v, p in sorted(per.items())))
     loss = ""
-    if product.get("loss_ok_min_variant"):
+    if _loss_first(product):
         low = _card_min_value(card_id, product)
         if low:
-            loss = f"\n   Номинал {low} выдаётся и в минус (до {float(product['loss_ok_min_variant']):g}× от оплаты)"
+            loss = f"\n   Номинал {low} выдаётся и в минус (до {_loss_first(product):g}× от оплаты)"
     return "   Номиналы карточки: " + ", ".join(rows) + per_line + loss
 
 

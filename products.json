@@ -772,6 +772,36 @@
       "stock_key": "psn_us",
       "g2_fallback": true,
       "howto": "Как активировать:\n▪️ PS5: PlayStation Store → «…» (три точки вверху) → «Активировать код» → введите код.\n▪️ PS4: PlayStation Store → «Активировать коды» (внизу меню слева).\n▪️ С компьютера или телефона: store.playstation.com → войдите в аккаунт → значок профиля → «Активировать коды».\n\n❗ Важно:\n• Код работает только на аккаунте PSN региона США.\n• Сумма зачислится на кошелёк аккаунта в долларах (USD).\n• Если код не активируется — напишите сюда в чат, менеджер поможет. Пожалуйста, не открывайте спор."
+    },
+    "105428052": {
+      "_comment": "Карточка «PSN Индия» на GGSel — коды PlayStation Store India: EpinBy первым, G2Bulk запасным, как PSN США. Номиналы у поставщиков сильно разнятся по цене за рупию, поэтому cheapest_combo: сумма собирается из самой дешёвой в закупке комбинации кодов (например, 2×1000 вместо одного 2000, если так дешевле); code_penalty — $ за каждый лишний код. Самый маленький номинал карточки — в минус намеренно.",
+      "title": "PSN Индия",
+      "card_name": "Подарочная карта PlayStation Store (Индия)",
+      "store_name": "PlayStation Store",
+      "unit": "INR",
+      "kind": "epinby_voucher",
+      "voucher_match": [
+        "psn|playstation"
+      ],
+      "voucher_match_re": [
+        "\\b(india|indian|индия|индии|ind)\\b|₹|\\binr\\b"
+      ],
+      "voucher_exclude": "plus|essential|extra|deluxe|premium|subscri|month|подписк",
+      "voucher_regex": "(?:₹|\\binr|\\brs\\.?)\\s*(\\d[\\d,.\\s]*\\d|\\d)|(?<![\\d.,])(\\d[\\d,.\\s]*\\d|\\d)\\s*(?:₹|inr\\b|rs\\b|руп|rupee)",
+      "amount_regex": "(?:₹|\\binr|\\brs\\.?)\\s*(\\d[\\d,.\\s]*\\d|\\d)|(?<![\\d.,])(\\d[\\d,.\\s]*\\d|\\d)\\s*(?:₹|inr\\b|rs\\b|руп|rupee)",
+      "amount_option": "номинал|сумма|рупи|inr|₹|пополн",
+      "min_amount": 100,
+      "dry_run_env": "VOUCHER_DRY_RUN",
+      "dry_run_default": "0",
+      "max_cost_share": 1.0,
+      "loss_ok_min_variant": 2.0,
+      "cheapest_combo": true,
+      "code_penalty": 0.1,
+      "max_codes": 6,
+      "confirm_before_code": true,
+      "stock_key": "psn_in",
+      "g2_fallback": true,
+      "howto": "Как активировать:\n▪️ PS5: PlayStation Store → «…» (три точки вверху) → «Активировать код» → введите код.\n▪️ PS4: PlayStation Store → «Активировать коды» (внизу меню слева).\n▪️ С компьютера или телефона: store.playstation.com → войдите в аккаунт → значок профиля → «Активировать коды».\n\n❗ Важно:\n• Код работает только на аккаунте PSN региона Индия.\n• Сумма зачислится на кошелёк аккаунта в рупиях (INR).\n• Если кодов несколько — активируйте все по очереди, суммы сложатся.\n• Если код не активируется — напишите сюда в чат, менеджер поможет. Пожалуйста, не открывайте спор."
     }
   }
 }

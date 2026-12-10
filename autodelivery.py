@@ -2109,6 +2109,9 @@ def _voucher_codes_block(codes):
     lines = "\n".join(f"{i}) {c}" for i, c in enumerate(codes, 1))
     return f"Ваши коды ({len(codes)} шт. — активируйте все по очереди, суммы сложатся):\n{lines}"
 _TL_RE = re.compile(r"(\d[\d\s.,]*)\s*(?:tl|try|лир|₺|турецк)", re.I)
+# рупии: «₹1000», «1000 INR», «INR 1,000», «Rs. 500», «2000 рупий»
+INR_RE_SRC = (r"(?:₹|\binr|\brs\.?)\s*(\d[\d,.\s]*\d|\d)"
+              r"|(?<![\d.,])(\d[\d,.\s]*\d|\d)\s*(?:₹|inr\b|rs\b|руп|rupee)")
 # доллары: «$10», «10$», «10 USD», «USD 10», «$10.00», «25 долларов»
 USD_RE_SRC = (r"(?<![\d.,])(\d{1,5})(?:[.,]\d{2})?\s*(?:\$|usd|us\s*dollars?|долл)"
               r"|(?:\$|usd)\s*(\d{1,5})(?![\d])")
@@ -2125,7 +2128,9 @@ def _rx_int(m):
     if not m:
         return None
     g = next((x for x in m.groups() if x), None) if m.groups() else m.group(0)
-    digits = re.sub(r"[^\d]", "", str(g or "").split(",")[0].split(".")[0])
+    g = re.sub(r"\s", "", str(g or ""))
+    th = re.fullmatch(r"(\d{1,3}(?:[.,]\d{3})+)(?:[.,]\d{1,2})?", g)   # разделители тысяч
+    digits = re.sub(r"\D", "", th.group(1)) if th else re.sub(r"\D", "", re.split(r"[.,]", g)[0])
     return int(digits) if digits else None
 
 
@@ -2340,12 +2345,19 @@ def _g2_codes(items):
 VOUCHER_CODE_PENALTY = 0.5   # $ «штрафа» за каждый лишний код: меньше кодов покупателю, если экономия копеечная
 
 
-def _voucher_plan(total, by_value, max_codes, penalty=VOUCHER_CODE_PENALTY):
+def _plan_opts(product):
+    """Как раскладывать сумму на коды. cheapest_combo — всегда самая дешёвая закупка (точный номинал не в приоритете,
+    если 2×1000 дешевле одного 2000); code_penalty — $ за каждый лишний код (меньше кодов, если экономия копеечная)."""
+    return {"penalty": float(product.get("code_penalty", VOUCHER_CODE_PENALTY)),
+            "exact_first": not product.get("cheapest_combo")}
+
+
+def _voucher_plan(total, by_value, max_codes, penalty=VOUCHER_CODE_PENALTY, exact_first=True):
     """Самая дешёвая раскладка суммы на номиналы (с учётом штрафа за число кодов). -> список номиналов или None."""
     values = sorted(by_value)
     if not values or total <= 0:
         return None
-    if total in by_value:
+    if exact_first and total in by_value:
         return [total]
     best = {0: (0.0, [])}
     for _ in range(max_codes):
@@ -2502,11 +2514,12 @@ def _plan_cost(plan, by_value):
     return sum(float(by_value[v][0].get("price") or 1e9) if v in by_value else 1e9 for v in plan)
 
 
-def _stock_choice(skey, invoice_id, total, by_value, max_codes, base_plan):
+def _stock_choice(skey, invoice_id, total, by_value, max_codes, base_plan, penalty=VOUCHER_CODE_PENALTY,
+                  exact_first=True):
     """Что взять из запаса и что докупить, чтобы вышло дешевле. -> (коды из запаса, номиналы к покупке)."""
     with _lock:
         entries = _stock_free(_stock_load(), skey, invoice_id)
-    base = (_plan_cost(base_plan, by_value) + VOUCHER_CODE_PENALTY * len(base_plan)) if base_plan else 1e18
+    base = (_plan_cost(base_plan, by_value) + penalty * len(base_plan)) if base_plan else 1e18
     if not entries or not total:
         return [], base_plan
     sums = {0: []}       # сумма из запаса -> самый короткий набор кодов
@@ -2520,10 +2533,10 @@ def _stock_choice(skey, invoice_id, total, by_value, max_codes, base_plan):
         if not s0:
             continue
         rest = total - s0
-        buy = [] if rest == 0 else _voucher_plan(rest, by_value, max_codes - len(combo))
+        buy = [] if rest == 0 else _voucher_plan(rest, by_value, max_codes - len(combo), penalty, exact_first)
         if buy is None:
             continue
-        cost = _plan_cost(buy, by_value) + VOUCHER_CODE_PENALTY * (len(combo) + len(buy))
+        cost = _plan_cost(buy, by_value) + penalty * (len(combo) + len(buy))
         if cost < best[2] - 1e-9:
             best = (combo, buy, cost)
     return best[0], best[1]
@@ -2848,10 +2861,11 @@ def _deliver_voucher(invoice_id, product, info, resume=None):
                 + (f", в G2Bulk тоже нет ({g2_err})" if product.get("g2_fallback") else "")
                 + ". Выдайте вручную." + warned + _balance_line())
         return
+    popts = _plan_opts(product)
     if not plan:
-        plan = _voucher_plan(total, by_value, max_codes)
+        plan = _voucher_plan(total, by_value, max_codes, **popts)
         if not plan:   # у EpinBy нет такого номинала — может, соберётся из запаса
-            s_used, s_buy = _stock_choice(skey, invoice_id, total, by_value, max_codes, None)
+            s_used, s_buy = _stock_choice(skey, invoice_id, total, by_value, max_codes, None, **popts)
             if s_used and s_buy == []:
                 plan = sorted((int(e["value"]) for e in s_used), reverse=True)
         if not plan:
@@ -2870,7 +2884,7 @@ def _deliver_voucher(invoice_id, product, info, resume=None):
     elif resume and resume.get("buy_started"):
         held, buy = [], plan          # покупка по старой раскладке уже начиналась — не меняем её
     else:
-        held, buy = _stock_choice(skey, invoice_id, total, by_value, max_codes, plan)
+        held, buy = _stock_choice(skey, invoice_id, total, by_value, max_codes, plan, **popts)
 
     def priced(buy):
         miss = [v for v in buy if v not in by_value]
@@ -3675,7 +3689,7 @@ def voucher_card_check(card_id, product, by_value=None):
             n = _rx_int(_amount_rx(product).search(text)) or (_plain_amount(text) if is_amount else None)
             if not n:
                 continue
-            plan = _voucher_plan(n, by_value, int(product.get("max_codes", 5)))
+            plan = _voucher_plan(n, by_value, int(product.get("max_codes", 5)), **_plan_opts(product))
             if plan:
                 cost = sum(float(by_value[x][0].get("price") or 0) for x in plan)
                 parts = f" ({' + '.join(map(str, plan))})" if len(plan) > 1 else ""
@@ -3686,12 +3700,19 @@ def voucher_card_check(card_id, product, by_value=None):
     if not rows:
         return (f"   ⚠️ в карточке {card_id} не нашёл вариантов с номиналом "
                 f"(опции: {[str(o.get('label') or o.get('name')) for o in data.get('options') or []]})")
+    per_line = ""
+    if product.get("cheapest_combo") and by_value:
+        per = {v: float(its[0].get("price") or 0) / v * 1000 for v, its in by_value.items() if v}
+        best = min(per.values()) if per else 0
+        per_line = (f"\n   Закупка за 1000 {product.get('unit', '')} (★ — выгоднее всего): " + ", ".join(
+            f"{v} — ${p:.2f}{' G2Bulk' if by_value[v][0].get('_src') == 'g2' else ''}{' ★' if p <= best + 1e-9 else ''}"
+            for v, p in sorted(per.items())))
     loss = ""
     if product.get("loss_ok_min_variant"):
         low = _card_min_value(card_id, product)
         if low:
             loss = f"\n   Номинал {low} выдаётся и в минус (до {float(product['loss_ok_min_variant']):g}× от оплаты)"
-    return "   Номиналы карточки: " + ", ".join(rows) + loss
+    return "   Номиналы карточки: " + ", ".join(rows) + per_line + loss
 
 
 def _single_startup_report():

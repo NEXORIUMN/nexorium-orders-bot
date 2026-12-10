@@ -299,11 +299,24 @@ class EpinbyError(Exception):
         self.http_status = http_status
 
 
+EP_THROTTLE_TRIES = 5
+
+
 def _epinby(method, path, body=None, idem_key=None):
     headers = {"X-API-KEY": EPINBY_KEY, "Accept": "application/json"}
     if idem_key:
         headers["X-Idempotency-Key"] = idem_key
-    r = requests.request(method, EPINBY_API + path, json=body, headers=headers, timeout=30)
+    for attempt in range(EP_THROTTLE_TRIES):
+        r = requests.request(method, EPINBY_API + path, json=body, headers=headers, timeout=30)
+        # «Too Many Attempts» (HTTP 429) — EpinBy просит сбавить частоту: запрос не выполнен, ждём и повторяем
+        if r.status_code != 429 and "too many attempts" not in r.text[:300].lower():
+            break
+        try:
+            wait = float(r.headers.get("Retry-After") or 0)
+        except (TypeError, ValueError):
+            wait = 0
+        if attempt < EP_THROTTLE_TRIES - 1:
+            time.sleep(min(max(wait, 2 * 2 ** attempt), 60))
     try:
         data = r.json()
     except Exception:
@@ -996,7 +1009,7 @@ def _uc_fallback_report():
     lines.append(f"⏳ Ответа поставщика жду до {POLL_TIMEOUT / 3600:g} ч, к запасному перехожу только при отказе.")
     rules = {}
     for v in _config.get("ggsel_products", {}).values():
-        if isinstance(v, dict) and v.get("g2_fallback"):
+        if isinstance(v, dict) and isinstance(v.get("g2_fallback"), dict):
             r = v["g2_fallback"]
             rules[r.get("game") or r.get("match")] = r
     for label, r in rules.items():
@@ -2232,9 +2245,9 @@ _G2_REGION_RE = re.compile(r"turk|türk|турц|\btr\b|\btry\b|\btl\b|₺", re.
 
 
 def _g2_voucher_catalog(product):
-    """Запасной поставщик кодов — G2Bulk (если в карточке g2_fallback): {номинал: [товары по возрастанию цены]}.
+    """Запасной поставщик кодов — G2Bulk (если в карточке g2_codes: true): {номинал: [товары по возрастанию цены]}.
     Товары приводятся к виду EpinBy: {id, name, price, _src: "g2"}."""
-    if not product.get("g2_fallback") or not g2bulk.KEY:
+    if not product.get("g2_codes") or not g2bulk.KEY:
         return {}
     rules = dict(product)
     if product.get("g2_match"):
@@ -2877,7 +2890,7 @@ def _deliver_voucher_main(invoice_id, product, info, resume=None):
     if not by_value and ep_err:
         _set_status(invoice_id, status="manual", error="каталог EpinBy не получен")
         _notify(f"❗ Заказ {invoice_id}: {title} — каталог кодов EpinBy не получен ({ep_err})"
-                + (f", в G2Bulk тоже нет ({g2_err})" if product.get("g2_fallback") else "")
+                + (f", в G2Bulk тоже нет ({g2_err})" if product.get("g2_codes") else "")
                 + ". Выдайте вручную." + warned + _balance_line())
         return
     popts = _plan_opts(product)
@@ -2889,7 +2902,7 @@ def _deliver_voucher_main(invoice_id, product, info, resume=None):
                 plan = sorted((int(e["value"]) for e in s_used), reverse=True)
         if not plan:
             have = ", ".join(str(v) for v in sorted(by_value)) or "нет"
-            where = "EpinBy и G2Bulk" if product.get("g2_fallback") else "EpinBy"
+            where = "EpinBy и G2Bulk" if product.get("g2_codes") else "EpinBy"
             _set_status(invoice_id, status="manual", error=f"нет номинала {total}")
             _notify(f"❗ Заказ {invoice_id}: {title} {total} — нет подходящих кодов в {where} "
                     f"(в наличии номиналы: {have}). Выдайте вручную." + warned + _balance_line())
@@ -2910,7 +2923,7 @@ def _deliver_voucher_main(invoice_id, product, info, resume=None):
         picks = [] if miss else [by_value[v][0] for v in buy]
         return miss, picks, sum(float(it.get("price") or 0) for it in picks)
 
-    sold_out = "EpinBy и G2Bulk" if product.get("g2_fallback") else "EpinBy"
+    sold_out = "EpinBy и G2Bulk" if product.get("g2_codes") else "EpinBy"
     missing, picks, cost = priced(buy)
     if missing:
         _set_status(invoice_id, status="manual", error=f"нет номинала {missing}")
@@ -3630,7 +3643,7 @@ def _voucher_startup_report():
             have = ", ".join(f"{v} (${float(its[0].get('price') or 0):.2f})" for v, its in sorted(by_value.items()))
             lines.append(f"🎟 {product.get('title', key)}{' (карточка ' + key + ')' if key.isdigit() else ''}: "
                          f"{mode}; коды в EpinBy: {have or 'нет в наличии'}")
-            if product.get("g2_fallback"):
+            if product.get("g2_codes"):
                 g2_by, g2_err = _g2_voucher_catalog_safe(product)
                 if g2_err:
                     lines.append(f"   ↪️ запасной G2Bulk: каталог не получен ({g2_err})")
@@ -3778,7 +3791,7 @@ def voucher_card_check(card_id, product, by_value=None):
                 g2 = " G2Bulk" if any(by_value[x][0].get("_src") == "g2" for x in plan) else ""
                 rows.append(f"✅ {n}{parts} ${cost:.2f}{g2}")
             else:
-                rows.append(f"❌ {n} — нет в EpinBy" + (" и G2Bulk" if product.get("g2_fallback") else ""))
+                rows.append(f"❌ {n} — нет в EpinBy" + (" и G2Bulk" if product.get("g2_codes") else ""))
     if not rows:
         return (f"   ⚠️ в карточке {card_id} не нашёл вариантов с номиналом "
                 f"(опции: {[str(o.get('label') or o.get('name')) for o in data.get('options') or []]})")

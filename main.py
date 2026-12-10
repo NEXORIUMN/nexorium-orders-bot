@@ -265,20 +265,26 @@ def format_sale(sale, info):
     return "\n".join(lines)
 
 
-TG_LIMIT = 4000   # Telegram принимает до 4096 символов в сообщении
+TG_LIMIT = 3800   # Telegram принимает до 4096 знаков; считает в UTF-16 (эмодзи — за два), берём с запасом
+
+
+def _u16(text):
+    """Длина так, как её считает Telegram (UTF-16)."""
+    return len(str(text).encode("utf-16-le")) // 2
 
 
 def _tg_chunks(text, limit=TG_LIMIT):
-    """Длинное сообщение -> части не длиннее limit, по границам строк."""
+    """Длинное сообщение -> части не длиннее limit (по счёту Telegram), по границам строк."""
     parts, cur = [], ""
     for line in str(text).split("\n"):
-        while len(line) > limit:
+        while _u16(line) > limit:
             if cur:
                 parts.append(cur)
                 cur = ""
-            parts.append(line[:limit])
-            line = line[limit:]
-        if cur and len(cur) + 1 + len(line) > limit:
+            cut = limit // 2   # с запасом на эмодзи
+            parts.append(line[:cut])
+            line = line[cut:]
+        if cur and _u16(cur) + 1 + _u16(line) > limit:
             parts.append(cur)
             cur = line
         else:
@@ -288,15 +294,50 @@ def _tg_chunks(text, limit=TG_LIMIT):
     return parts or [str(text)]
 
 
+def _tg_post(url, payload):
+    """sendMessage с повтором: «Too Many Requests» — ждём, сколько просит Telegram; сбой сети/5xx — до 3 раз."""
+    r = None
+    for attempt in range(4):
+        try:
+            r = requests.post(url, json=payload, timeout=20)
+        except requests.RequestException:
+            if attempt == 3:
+                raise
+            time.sleep(3 * (attempt + 1))
+            continue
+        if r.status_code == 429:
+            try:
+                wait = float((r.json().get("parameters") or {}).get("retry_after") or 3)
+            except Exception:
+                wait = 3
+            time.sleep(min(wait + 1, 60))
+            continue
+        if r.status_code >= 500 and attempt < 3:
+            time.sleep(3 * (attempt + 1))
+            continue
+        return r
+    return r
+
+
 def send_telegram(text):
+    url = f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage"
+    failed = []
     for chunk in _tg_chunks(text):
-        url = f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage"
-        r = requests.post(url, json={"chat_id": TG_CHAT_ID, "text": chunk, "parse_mode": "HTML"}, timeout=20)
-        if r.status_code == 400 and "parse" in r.text.lower():
+        r = _tg_post(url, {"chat_id": TG_CHAT_ID, "text": chunk, "parse_mode": "HTML"})
+        if r is not None and r.status_code == 400 and ("parse" in r.text.lower() or "entit" in r.text.lower()):
             # в тексте «&» или «<» (например, «App Store & iTunes») — отправляем без разметки
-            r = requests.post(url, json={"chat_id": TG_CHAT_ID, "text": chunk}, timeout=20)
-        if not r.ok:
-            raise RuntimeError(f"Telegram не принял сообщение: {r.text[:300]}")
+            r = _tg_post(url, {"chat_id": TG_CHAT_ID, "text": chunk})
+        if r is not None and r.status_code == 400 and "too long" in r.text.lower():
+            # на всякий случай: Telegram посчитал длиннее — делим ещё раз пополам
+            for half in _tg_chunks(chunk, TG_LIMIT // 2):
+                r = _tg_post(url, {"chat_id": TG_CHAT_ID, "text": half})
+        if r is None or not r.ok:
+            failed.append((r.text[:200] if r is not None else "нет ответа"))
+            continue   # остальные части всё равно отправляем
+        if len(_tg_chunks(text)) > 1:
+            time.sleep(0.5)
+    if failed:
+        raise RuntimeError(f"Telegram не принял {len(failed)} част(ь/и) сообщения: {failed[0]}")
 
 
 def notify(text):

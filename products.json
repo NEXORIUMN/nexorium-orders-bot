@@ -744,6 +744,34 @@
       "stock_key": "appstore_tr",
       "g2_fallback": true,
       "howto": "Как активировать:\n▪️ iPhone / iPad: App Store → значок профиля (вверху справа) → «Погасить подарочную карту или код» → «Ввести код вручную» → введите код.\n▪️ Mac: App Store → ваше имя (внизу слева) → «Погасить подарочную карту» → введите код.\n\n❗ Важно:\n• Код работает только на Apple ID региона Турция.\n• Сумма зачислится на баланс Apple ID в лирах (TRY).\n• Если код не активируется — напишите сюда в чат, менеджер поможет. Пожалуйста, не открывайте спор."
+    },
+    "105424954": {
+      "_comment": "Карточка «PSN США» на GGSel — коды PlayStation Store USA: EpinBy первым, G2Bulk запасным. Как PSN Турция: предупреждение о видеозаписи, код после ответа «Готов». Номинал в долларах ($10 / 10 USD). Регион — целыми словами USA/US/United States/США. Самый маленький номинал карточки продаётся в минус намеренно (loss_ok_min_variant).",
+      "title": "PSN США",
+      "card_name": "Подарочная карта PlayStation Store (США)",
+      "store_name": "PlayStation Store",
+      "unit": "USD",
+      "kind": "epinby_voucher",
+      "voucher_match": [
+        "psn|playstation"
+      ],
+      "voucher_match_re": [
+        "\\b(usa|us|u\\.s\\.|united\\s+states|america|сша)\\b"
+      ],
+      "voucher_exclude": "plus|essential|extra|deluxe|premium|subscri|month|подписк",
+      "voucher_regex": "(?<![\\d.,])(\\d{1,5})(?:[.,]\\d{2})?\\s*(?:\\$|usd|us\\s*dollars?|долл)|(?:\\$|usd)\\s*(\\d{1,5})(?![\\d])",
+      "amount_regex": "(?<![\\d.,])(\\d{1,5})(?:[.,]\\d{2})?\\s*(?:\\$|usd|us\\s*dollars?|долл)|(?:\\$|usd)\\s*(\\d{1,5})(?![\\d])",
+      "amount_option": "номинал|сумма|долл|usd|$|пополн",
+      "min_amount": 5,
+      "dry_run_env": "VOUCHER_DRY_RUN",
+      "dry_run_default": "0",
+      "max_cost_share": 1.0,
+      "loss_ok_min_variant": 2.0,
+      "max_codes": 5,
+      "confirm_before_code": true,
+      "stock_key": "psn_us",
+      "g2_fallback": true,
+      "howto": "Как активировать:\n▪️ PS5: PlayStation Store → «…» (три точки вверху) → «Активировать код» → введите код.\n▪️ PS4: PlayStation Store → «Активировать коды» (внизу меню слева).\n▪️ С компьютера или телефона: store.playstation.com → войдите в аккаунт → значок профиля → «Активировать коды».\n\n❗ Важно:\n• Код работает только на аккаунте PSN региона США.\n• Сумма зачислится на кошелёк аккаунта в долларах (USD).\n• Если код не активируется — напишите сюда в чат, менеджер поможет. Пожалуйста, не открывайте спор."
     }
   }
 }

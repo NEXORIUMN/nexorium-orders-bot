@@ -856,13 +856,21 @@ def _stock_command(cmd, args):
     skey = keys[0] if len(keys) == 1 else None
     if parts and not parts[0].isdigit():
         word = parts.pop(0).lower()
-        found = [k for k in keys if k.lower() == word] or [k for k in keys if k.lower().startswith(word)]
+        # «psn_us», «psnus», «psn us», «psn сша», «appstore»: точное имя, имя без «_», регион вторым словом
+        alias = {"сша": "us", "usa": "us", "америка": "us", "турция": "tr", "turkey": "tr"}
+        if parts and not parts[0].isdigit():
+            word = word + "_" + alias.get(parts[0].lower(), parts[0].lower())
+            parts.pop(0)
+        flat = word.replace("_", "")
+        found = ([k for k in keys if k.lower() == word] or [k for k in keys if k.lower().replace("_", "") == flat]
+                 or [k for k in keys if k.lower().startswith(word)])
         skey = found[0] if len(found) == 1 else None
         if not skey:
-            return f"Не знаю группу «{word}». Группы кодов: {', '.join(keys)}"
+            what = "Уточните группу" if len(found) > 1 else f"Не знаю группу «{word}»"
+            return f"{what}. Группы кодов: {', '.join(found or keys)}"
     if not skey or len(parts) < 2 or not parts[0].isdigit():
         if len(keys) > 1:
-            return ("Укажите группу, номинал и код: " + ", ".join(f"/stockadd {k.split('_')[0]} 500 КОД" for k in keys)
+            return ("Укажите группу, номинал и код: " + ", ".join(f"/stockadd {k} 500 КОД" for k in keys)
                     + f"\nГруппы кодов: {', '.join(keys)}")
         return "Пример: /stockadd 2000 XXXX-XXXX-XXXX — номинал и код (можно несколько кодов одного номинала)"
     value, out = int(parts[0]), []

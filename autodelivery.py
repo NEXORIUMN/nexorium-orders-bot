@@ -2109,6 +2109,37 @@ def _voucher_codes_block(codes):
     lines = "\n".join(f"{i}) {c}" for i, c in enumerate(codes, 1))
     return f"Ваши коды ({len(codes)} шт. — активируйте все по очереди, суммы сложатся):\n{lines}"
 _TL_RE = re.compile(r"(\d[\d\s.,]*)\s*(?:tl|try|лир|₺|турецк)", re.I)
+# доллары: «$10», «10$», «10 USD», «USD 10», «$10.00», «25 долларов»
+USD_RE_SRC = (r"(?<![\d.,])(\d{1,5})(?:[.,]\d{2})?\s*(?:\$|usd|us\s*dollars?|долл)"
+              r"|(?:\$|usd)\s*(\d{1,5})(?![\d])")
+
+
+def _amount_rx(product):
+    """Шаблон номинала в опциях заказа и вариантах карточки: amount_regex карточки или лиры (TL/TRY/₺)."""
+    src = product.get("amount_regex")
+    return re.compile(src, re.I) if src else _TL_RE
+
+
+def _rx_int(m):
+    """Число из совпадения шаблона номинала (первая непустая группа, без копеек и пробелов)."""
+    if not m:
+        return None
+    g = next((x for x in m.groups() if x), None) if m.groups() else m.group(0)
+    digits = re.sub(r"[^\d]", "", str(g or "").split(",")[0].split(".")[0])
+    return int(digits) if digits else None
+
+
+def _voucher_text_ok(product, text):
+    """Подходит ли товар поставщика карточке: слова voucher_match (подстрокой), регион voucher_match_re
+    (регулярками, целыми словами — чтобы «us» не нашлось в «plus» или «Russia») и не voucher_exclude."""
+    low = text.lower()
+    words = [w.lower() for w in product.get("voucher_match", [])]
+    if not all(any(v in low for v in w.split("|")) for w in words):
+        return False
+    if not all(re.search(rx, text, re.I) for rx in product.get("voucher_match_re") or []):
+        return False
+    ex = product.get("voucher_exclude")
+    return not (ex and re.search(ex, text, re.I))
 
 
 def _plain_amount(text):
@@ -2121,23 +2152,23 @@ def _plain_amount(text):
 def _voucher_amount(product, info):
     """Сколько лир (или единиц) нужно выдать. -> (сумма, откуда) или (None, причина)."""
     options = _options(info or {})
+    rx = _amount_rx(product)
     texts = []
     if product.get("amount_option"):
         val = _find_option(options, product["amount_option"])
         if val:
             texts.append(val)
-            if not _TL_RE.search(val):
+            if not rx.search(val):
                 n = _plain_amount(val)   # в поле номинала может быть просто «500»
                 if n and n >= int(product.get("min_amount", 50)):
                     return n, f"«{val[:60]}»"
     texts += [v for _n, v in options]
     texts += [str((info or {}).get("_product_name") or "")]
     for text in texts:
-        m = _TL_RE.search(str(text))
+        m = rx.search(str(text))
         if m:
-            digits = re.sub(r"[^\d]", "", m.group(1).split(",")[0].split(".")[0])
-            if digits:
-                n = int(digits)
+            n = _rx_int(m)
+            if n:
                 try:
                     cnt = int(float((info or {}).get("cnt_goods") or 1))
                 except (TypeError, ValueError):
@@ -2156,16 +2187,11 @@ def _voucher_amount(product, info):
 
 def _voucher_catalog(product):
     """Коды EpinBy для товара: {номинал: [товары по возрастанию цены]} (только в наличии)."""
-    words = [w.lower() for w in product.get("voucher_match", [])]
-    exclude = re.compile(product["voucher_exclude"], re.I) if product.get("voucher_exclude") else None
     rx = re.compile(product.get("voucher_regex") or r"(\d[\d\s]*)\s*(?:tl|try|₺)", re.I)
     by_value = {}
     for it in _ep_vouchers():
         text = f"{it.get('category') or ''} {it.get('game') or ''} {it.get('name') or ''}"
-        low = text.lower()
-        if not all(any(v in low for v in w.split("|")) for w in words):
-            continue
-        if exclude and exclude.search(text):
+        if not _voucher_text_ok(product, text):
             continue
         if str(it.get("stock_status") or "in_stock").lower() in ("out_of_stock", "disabled"):
             continue
@@ -2174,7 +2200,9 @@ def _voucher_catalog(product):
         m = rx.search(str(it.get("name") or ""))
         if not m:
             continue
-        value = int(re.sub(r"\D", "", m.group(1)))
+        value = _rx_int(m)
+        if not value:
+            continue
         by_value.setdefault(value, []).append(it)
     for value in by_value:
         by_value[value].sort(key=lambda it: float(it.get("price") or 1e9))
@@ -2189,27 +2217,26 @@ def _g2_voucher_catalog(product):
     Товары приводятся к виду EpinBy: {id, name, price, _src: "g2"}."""
     if not product.get("g2_fallback") or not g2bulk.KEY:
         return {}
-    words = [w.lower() for w in product.get("g2_match") or product.get("voucher_match", [])]
-    ex_src = product.get("g2_exclude") or product.get("voucher_exclude")
-    exclude = re.compile(ex_src, re.I) if ex_src else None
+    rules = dict(product)
+    if product.get("g2_match"):
+        rules["voucher_match"] = product["g2_match"]
+    if product.get("g2_exclude"):
+        rules["voucher_exclude"] = product["g2_exclude"]
     rx = re.compile(product.get("voucher_regex") or r"(\d[\d\s]*)\s*(?:tl|try|₺)", re.I)
     by_value = {}
     for it in g2bulk.products():
         title = str(it.get("title") or "")
         text = f"{it.get('category_title') or ''} {title}"
-        low = text.lower()
-        if not all(any(v in low for v in w.split("|")) for w in words):
-            continue
-        if exclude and exclude.search(text):
+        if not _voucher_text_ok(rules, text):
             continue
         stock = it.get("stock")
         if stock is not None and str(stock).lstrip("-").isdigit() and int(stock) == 0:
             continue
-        m = rx.search(title)
-        value = int(re.sub(r"\D", "", m.group(1))) if m else None
+        value = _rx_int(rx.search(title))
         if not value:   # номинал без валюты в названии — только если регион виден по названию/категории
             fv = re.sub(r"[^\d.]", "", str(it.get("face_value") or "")).split(".")[0]
-            if fv.isdigit() and _G2_REGION_RE.search(text):
+            region_ok = bool(product.get("voucher_match_re")) or _G2_REGION_RE.search(text)
+            if fv.isdigit() and region_ok:
                 value = int(fv)
         if not value:
             continue
@@ -2622,9 +2649,9 @@ def _ep_order_value(data, product):
         v = data.get(k)
         if isinstance(v, dict):
             v = v.get("name") or v.get("title")
-        m = rx.search(str(v or ""))
-        if m:
-            return int(re.sub(r"\D", "", m.group(1)))
+        n = _rx_int(rx.search(str(v or "")))
+        if n:
+            return n
     return None
 
 
@@ -2873,6 +2900,11 @@ def _deliver_voucher(invoice_id, product, info, resume=None):
     # выдавать, пока себестоимость не больше 2× выплаты (страховка от ошибки цены у поставщика)
     share = float(product.get("max_cost_share", 1.0))
     share = float((product.get("cost_share_by_value") or {}).get(str(total), share))
+    # loss_ok_min_variant: 2.0 — самый маленький номинал карточки продаётся в минус намеренно
+    if product.get("loss_ok_min_variant") and str(total) not in (product.get("cost_share_by_value") or {}):
+        card = str((_get_record(invoice_id) or {}).get("config_key") or "")
+        if card.isdigit() and total == _card_min_value(card, product):
+            share = max(share, float(product["loss_ok_min_variant"]))
     # max_cost_usd_by_value {"10": 1.0}: дешёвый номинал выдаём всегда, даже в минус, —
     # лишь бы код стоил не больше $1 (страховка от ошибки цены у поставщика)
     cap = (product.get("max_cost_usd_by_value") or {}).get(str(total))
@@ -3587,6 +3619,43 @@ def _voucher_startup_report():
     return "\n".join(lines)
 
 
+_card_values_cache = {}
+
+
+def _card_values(card_id, product):
+    """Номиналы вариантов карточки GGSel (через API продавца, кэш 10 мин). -> отсортированный список."""
+    hit = _card_values_cache.get(str(card_id))
+    if hit and time.time() - hit[0] < 600:
+        return hit[1]
+    fn = _hooks.get("product_data")
+    try:
+        data = fn(card_id) if fn else None
+    except Exception:
+        data = None
+    values = set()
+    for opt in (data or {}).get("options") or []:
+        label = str(opt.get("label") or opt.get("name") or "")
+        is_amount = _option_name_match(label, product.get("amount_option", ""))
+        for v in opt.get("variants") or []:
+            if str(v.get("visible", 1)) == "0":
+                continue
+            text = str(v.get("text") or v.get("value") or "")
+            n = _rx_int(_amount_rx(product).search(text)) or (_plain_amount(text) if is_amount else None)
+            if n:
+                values.add(n)
+    values = sorted(values)
+    if values:
+        _card_values_cache[str(card_id)] = (time.time(), values)
+    elif hit:
+        return hit[1]   # GGSel не ответил — последние известные номиналы карточки
+    return values
+
+
+def _card_min_value(card_id, product):
+    values = _card_values(card_id, product)
+    return values[0] if values else None
+
+
 def voucher_card_check(card_id, product, by_value=None):
     """Каждый вариант номинала в карточке GGSel -> найдётся ли код в EpinBy и почём."""
     fn = _hooks.get("product_data")
@@ -3603,9 +3672,7 @@ def voucher_card_check(card_id, product, by_value=None):
         is_amount = _option_name_match(label, product.get("amount_option", ""))
         for v in variants:
             text = str(v.get("text") or v.get("value") or "")
-            m = _TL_RE.search(text)
-            n = int(re.sub(r"\D", "", m.group(1).split(",")[0].split(".")[0])) if m else (
-                _plain_amount(text) if is_amount else None)
+            n = _rx_int(_amount_rx(product).search(text)) or (_plain_amount(text) if is_amount else None)
             if not n:
                 continue
             plan = _voucher_plan(n, by_value, int(product.get("max_codes", 5)))
@@ -3619,7 +3686,12 @@ def voucher_card_check(card_id, product, by_value=None):
     if not rows:
         return (f"   ⚠️ в карточке {card_id} не нашёл вариантов с номиналом "
                 f"(опции: {[str(o.get('label') or o.get('name')) for o in data.get('options') or []]})")
-    return "   Номиналы карточки: " + ", ".join(rows)
+    loss = ""
+    if product.get("loss_ok_min_variant"):
+        low = _card_min_value(card_id, product)
+        if low:
+            loss = f"\n   Номинал {low} выдаётся и в минус (до {float(product['loss_ok_min_variant']):g}× от оплаты)"
+    return "   Номиналы карточки: " + ", ".join(rows) + loss
 
 
 def _single_startup_report():

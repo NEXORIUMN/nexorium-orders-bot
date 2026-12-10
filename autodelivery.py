@@ -3012,7 +3012,8 @@ def _deliver_packetup(invoice_id, product, info, resume=None):
 
 
 CREW_CARD = "105391677"   # карточка с настройками набора Fortnite Crew (товар PacketUP, текст инструкции)
-_CREW_TITLE_RE = re.compile(r"fortnite|фортнайт|crew|отряд|\bкрю\b|v-?bucks?|в-?бакс", re.I)
+# В-баксы пишут как угодно: V-БАКСЫ (латинская V + кириллица), В-баксы, V-Bucks, vbucks, вбаксы, «Баксы Фортнайт»…
+_CREW_TITLE_RE = re.compile(r"fortnite|фортнайт|fortnait|crew|отряд|\bкрю\b|[vв][\s\-]*(?:bucks?|бакс|baks)|\bбакс", re.I)
 _crew_hinted = set()
 
 

@@ -2871,9 +2871,9 @@ def _pup_codes_line(codes):
     return "🔑 Ваши ключи (активируйте все):\n" + "\n".join(f"{i}) {c}" for i, c in enumerate(codes, 1))
 
 
-def _pup_pick(product):
+def _pup_pick(product, fresh=False):
     """Товар PacketUP для карточки: по pup_sku или по словам pup_match (один вид товара). -> (товар, ошибка)."""
-    items = packetup.products()
+    items = packetup.products(fresh=fresh)
     if product.get("pup_sku"):
         found = [it for it in items if str(it.get("sku")) == str(product["pup_sku"])]
     else:
@@ -2897,9 +2897,82 @@ def _pup_pick(product):
     return sorted(avail, key=lambda it: float(it.get("price") or 1e9))[0], None
 
 
+# «нет в наличии» у PacketUP обычно на минуты: такие отказы бот повторяет новым заказом
+PUP_RETRY_RE = re.compile(r"stock|unavailab|temporar|try.?later|sold.?out|no.?items|нет в наличии", re.I)
+PUP_RETRY_MINUTES = 60      # по умолчанию; в карточке — oos_retry_minutes
+
+
+def _pup_idem(invoice_id, attempt):
+    """Ключ идемпотентности попытки: тот же номер попытки — тот же заказ PacketUP (без дубля после перезапуска)."""
+    return f"ggsel-{invoice_id}-pup" if attempt <= 1 else f"ggsel-{invoice_id}-pup-{attempt}"
+
+
+def _pup_next_attempt(rec):
+    """С какой попытки начинать новый запуск (/crew): окончательно отклонённую попытку тем же ключом не повторяем —
+    PacketUP вернул бы тот же отказ. Если исход прошлой попытки неизвестен — тот же ключ (дубля не будет)."""
+    n = int(rec.get("pup_attempt") or (1 if rec.get("buy_started") else 0))
+    if not n:
+        return 1
+    final = rec.get("pup_attempt_final") or re.search(r"PacketUP \S+: (FAILED|PARTIAL|COMPLETED)", str(rec.get("error") or ""))
+    return n + 1 if final else n
+
+
+def _pup_wait(started):
+    """Пауза между попытками: первые 15 минут — минута, дальше — 3 минуты."""
+    return 60 if time.time() - started < 15 * 60 else 180
+
+
+def _pup_sleep(invoice_id, seconds):
+    """Пауза перед следующей попыткой. -> True, если менеджер остановил повторы (/crew НОМЕР стоп)."""
+    end = time.time() + seconds
+    while time.time() < end:
+        if (_get_record(invoice_id) or {}).get("pup_stop"):
+            return True
+        time.sleep(min(5, max(0.01, end - time.time())))
+    return bool((_get_record(invoice_id) or {}).get("pup_stop"))
+
+
+def _pup_stopped(invoice_id, title):
+    _set_status(invoice_id, status="manual", error="повторы остановлены командой")
+    _notify(f"⏹ Заказ {invoice_id}: {title} — повторные попытки остановлены, ключ не покупаю.")
+
+
+def _pup_send(invoice_id, product, codes, qty, label, order_no, margin, attempts=1):
+    """Отправить купленные ключи покупателю и отчитаться в группу."""
+    title = product.get("title", "Товар")
+    template = MSG_PUP_TEMPLATES.get(product.get("message", ""), "✅ Спасибо за покупку!\n\n{codes}")
+    text = template.format(codes=_pup_codes_line(codes))
+    fn = _hooks.get("send_chat")
+    try:
+        if not fn:
+            raise RuntimeError("отправка в чат не настроена")
+        fn(invoice_id, text)
+    except Exception as e:
+        _set_status(invoice_id, status="manual", error="ключ куплен, но не отправлен в чат")
+        _notify(f"❗ Заказ {invoice_id}: {title} — ключ куплен, но в чат GGSel не отправился ({_hide(e)[:150]}). "
+                f"Отправьте покупателю вручную (или повторите /crew {invoice_id} — бот дошлёт этот же ключ, "
+                f"новый не купит):\n" + "\n".join(codes))
+        return
+    _set_status(invoice_id, status="done", pup_codes_sent=True)
+    if product.get("activation_check") == "bypriceactivate":
+        # следим, когда покупатель активирует ключ, чтобы попросить подтвердить заказ (_activation_watch_once)
+        _set_status(invoice_id, watch_keys=codes, watch_since=time.time(), watch_last=time.time())
+    partial = f"\n⚠️ Выдано {len(codes)} из {qty} — остальное PacketUP вернул на баланс." if len(codes) < qty else ""
+    tries = f"\nКупил с {attempts}-й попытки (до этого у PacketUP не было в наличии)." if attempts > 1 else ""
+    try:
+        bal = packetup.balance().get("available")
+        bal_line = f"\n📦 Баланс PacketUP HUB: ${bal}"
+    except Exception:
+        bal_line = ""
+    _notify(f"✅ Заказ {invoice_id} выдан автоматически: {title} — ключ с инструкцией отправлен покупателю "
+            f"({', '.join(_mask(c) for c in codes)}).\nPacketUP HUB: {label}, заказ {order_no}"
+            f"{margin}{partial}{tries}{bal_line}")
+
+
 def _deliver_packetup(invoice_id, product, info, resume=None):
     title = product.get("title", "Товар")
     dry = _mix_dry(product)
+    rec = _get_record(invoice_id) or {}
     if resume:
         qty = int(resume.get("qty") or 1)
         paid_usd, paid_kind = resume.get("paid_usd"), resume.get("paid_kind")
@@ -2913,10 +2986,47 @@ def _deliver_packetup(invoice_id, product, info, resume=None):
             _notify(f"❗ Автовыдача, заказ {invoice_id} ({title}): необычное количество ({qty}), выдайте вручную.")
             return
         paid_usd, paid_kind = _steam_paid_usd(info)
-    try:
-        item, err = _pup_pick(product)
-    except packetup.PacketUpError as e:
-        item, err = None, f"каталог PacketUP HUB не получен ({e.code} {e.message})"
+    margin_of = lambda cost: f"\nНаша {paid_kind} ≈ ${paid_usd:.2f}, прибыль ≈ ${paid_usd - cost:.2f}" if paid_usd else ""
+
+    # ключи уже куплены раньше, но покупателю не ушли — досылаем их, новые не покупаем
+    if rec.get("pup_codes") and not rec.get("pup_codes_sent"):
+        _set_status(invoice_id, status="in_progress")
+        _pup_send(invoice_id, product, list(rec["pup_codes"]), int(rec.get("qty") or qty), rec.get("pup_label") or title,
+                  rec.get("pup_order_no") or "?", "", int(rec.get("pup_attempt") or 1))
+        return
+
+    retry_min = float(product.get("oos_retry_minutes", PUP_RETRY_MINUTES))
+    deadline = float(rec.get("pup_retry_until") or 0) if resume else 0
+    if not deadline:
+        deadline = time.time() + retry_min * 60
+    started = deadline - retry_min * 60
+    noticed = bool(resume and rec.get("pup_oos_noticed"))
+
+    def oos_notice(why):
+        nonlocal noticed
+        if not noticed:
+            noticed = True
+            _set_status(invoice_id, pup_oos_noticed=True)
+            _notify(f"⏳ Заказ {invoice_id}: {title} — {why}. Пробую снова: первые 15 мин каждую минуту, потом раз в "
+                    f"3 мин, всего до {int(retry_min)} мин. Выдали вручную — остановить: /crew {invoice_id} стоп")
+
+    # товар в каталоге PacketUP (если «нет в наличии» — ждём, пока появится)
+    fresh = False
+    while True:
+        try:
+            item, err = _pup_pick(product, fresh=fresh)
+        except packetup.PacketUpError as e:
+            item, err = None, f"каталог PacketUP HUB не получен ({e.code} {e.message})"
+        if item or not ("нет в наличии" in err or "не получен" in err) or dry \
+                or time.time() + _pup_wait(started) > deadline:
+            break
+        # plan нужен, чтобы после перезапуска бот продолжил ждать (_resume_unfinished)
+        _set_status(invoice_id, status="in_progress", pup_retry_until=deadline, plan=rec.get("plan") or ["?"],
+                    qty=qty, paid_usd=paid_usd, paid_kind=paid_kind)
+        oos_notice(err)
+        if _pup_sleep(invoice_id, _pup_wait(started)):
+            return _pup_stopped(invoice_id, title)
+        fresh = True
     if not item:
         _set_status(invoice_id, status="manual", error=err[:300])
         _notify(f"❗ Заказ {invoice_id}: {title} — {err}. Выдайте вручную.")
@@ -2924,92 +3034,103 @@ def _deliver_packetup(invoice_id, product, info, resume=None):
     sku = str(item.get("sku"))
     cost = float(item.get("price") or 0) * qty
     label = f"«{item.get('name')}» ×{qty}" if qty > 1 else f"«{item.get('name')}»"
+    margin = margin_of(cost)
     if not resume:
-        _set_status(invoice_id, status="new", plan=[sku], sku=sku, qty=qty, paid_usd=paid_usd, paid_kind=paid_kind)
+        _set_status(invoice_id, status="new", plan=[sku], sku=sku, qty=qty, paid_usd=paid_usd, paid_kind=paid_kind,
+                    pup_label=label)
     share = float(product.get("max_cost_share", 1.0))
     if paid_usd and cost > paid_usd * share:
         _set_status(invoice_id, status="manual", error="себестоимость выше оплаты")
         _notify(f"❗ Заказ {invoice_id}: {title} — {label} стоит ${cost:.2f} в PacketUP, а наша {paid_kind} "
                 f"≈ ${paid_usd:.2f}. Не покупаю (был бы минус), выдайте вручную.")
         return
-    margin = f"\nНаша {paid_kind} ≈ ${paid_usd:.2f}, прибыль ≈ ${paid_usd - cost:.2f}" if paid_usd else ""
     if dry:
         _set_status(invoice_id, status="dry_run")
         _notify(f"🧪 Тест. Заказ {invoice_id}: {title}.\nКупил бы в PacketUP HUB: {label} (sku {sku}) = ${cost:.2f}"
                 f"{margin}\nКлюч с инструкцией отправил бы покупателю в чат. Ничего не куплено (тестовый режим).")
         return
 
-    _set_status(invoice_id, status="in_progress", buy_started=True)
-    idem = f"ggsel-{invoice_id}-pup"   # тот же ключ после перезапуска — тот же заказ, без дубля
-    order, err = None, "нет ответа"
-    for attempt in range(NET_RETRIES):
-        try:
-            order = packetup.create_order(sku, idem, quantity=qty)
-            break
-        except packetup.PacketUpError as e:
-            err = f"{e.code} {e.message}"
-            if e.code != "NETWORK" and (e.status or 0) < 500:
-                if "balance" in str(e.code).lower() or "fund" in str(e.code).lower():
-                    _notify("💸 На балансе PacketUP HUB не хватает денег! Пополните баланс.")
-                break
-            time.sleep(min(5 * 2 ** attempt, 120))
-    if order is None:
-        _set_status(invoice_id, status="manual", error=err[:300])
-        _notify(f"❗ Заказ {invoice_id}: {title} — PacketUP HUB не принял заказ: {err}. Выдайте вручную.")
-        return
-    order_id = order.get("id") or order.get("order_id")
-    last = {"data": order}
-
-    def status_now():
-        data = packetup.get_order(order_id) or {}
-        last["data"] = data
-        return data.get("status")
-
-    status = str(order.get("status") or "").upper()
-    if status not in PUP_FINAL:
-        status = _poll(status_now, PUP_FINAL, label=f"Заказ {invoice_id}")
+    if resume:
+        attempt = int(resume.get("pup_attempt") or 1) + (1 if resume.get("pup_attempt_final") else 0)
     else:
-        try:
-            status_now()
-        except Exception:
-            pass
-    data = last["data"] or {}
-    codes = [str(it.get("code") or it.get("pin") or it.get("claim_url"))
-             for it in data.get("items") or []
-             if str(it.get("status") or "").lower() == "delivered" and (it.get("code") or it.get("pin") or it.get("claim_url"))]
-    if not codes:
-        reasons = ", ".join(str(it.get("failure_reason")) for it in data.get("items") or [] if it.get("failure_reason"))
-        _set_status(invoice_id, status="manual", error=f"PacketUP {order_id}: {status}")
-        _notify(f"❗ Заказ {invoice_id}: {title} — PacketUP HUB, заказ {data.get('number') or order_id}: статус {status}"
-                + (f" ({reasons})" if reasons else "") + ", ключ не получен. Деньги за невыданное PacketUP возвращает. "
-                f"Выдайте вручную.")
-        return
-    template = MSG_PUP_TEMPLATES.get(product.get("message", ""), "✅ Спасибо за покупку!\n\n{codes}")
-    text = template.format(codes=_pup_codes_line(codes))
-    fn = _hooks.get("send_chat")
-    try:
-        if not fn:
-            raise RuntimeError("отправка в чат не настроена")
-        fn(invoice_id, text)
-    except Exception as e:
-        _set_status(invoice_id, status="manual", error="ключ куплен, но не отправлен в чат")
-        _notify(f"❗ Заказ {invoice_id}: {title} — ключ куплен, но в чат GGSel не отправился ({_hide(e)[:150]}). "
-                f"Отправьте покупателю вручную:\n" + "\n".join(codes))
-        return
-    _set_status(invoice_id, status="done")
-    if product.get("activation_check") == "bypriceactivate":
-        # следим, когда покупатель активирует ключ, чтобы попросить подтвердить заказ (_activation_watch_once)
-        _set_status(invoice_id, watch_keys=codes, watch_since=time.time(), watch_last=time.time())
-    partial = f"\n⚠️ Выдано {len(codes)} из {qty} — остальное PacketUP вернул на баланс." if len(codes) < qty else ""
-    try:
-        bal = packetup.balance().get("available")
-        bal_line = f"\n📦 Баланс PacketUP HUB: ${bal}"
-    except Exception:
-        bal_line = ""
-    _notify(f"✅ Заказ {invoice_id} выдан автоматически: {title} — ключ с инструкцией отправлен покупателю "
-            f"({', '.join(_mask(c) for c in codes)}).\nPacketUP HUB: {label}, заказ {data.get('number') or order_id}"
-            f"{margin}{partial}{bal_line}")
+        attempt = _pup_next_attempt(rec)
+    while True:
+        # номер попытки записан ДО заказа: после перезапуска — тот же ключ идемпотентности, без дубля
+        _set_status(invoice_id, status="in_progress", buy_started=True, pup_attempt=attempt, pup_attempt_final=False,
+                    pup_retry_until=deadline)
+        idem = _pup_idem(invoice_id, attempt)
+        order, err = None, "нет ответа"
+        for net_try in range(NET_RETRIES):
+            try:
+                order = packetup.create_order(sku, idem, quantity=qty)
+                break
+            except packetup.PacketUpError as e:
+                err = f"{e.code} {e.message}"
+                if e.code != "NETWORK" and (e.status or 0) < 500:
+                    if "balance" in str(e.code).lower() or "fund" in str(e.code).lower():
+                        _notify("💸 На балансе PacketUP HUB не хватает денег! Пополните баланс.")
+                    break
+                time.sleep(min(5 * 2 ** net_try, 120))
+        if order is None:
+            # отказ «нет в наличии» прямо при создании заказа — тоже повторяем
+            if PUP_RETRY_RE.search(err) and time.time() + _pup_wait(started) <= deadline:
+                _set_status(invoice_id, pup_attempt_final=True)
+                oos_notice(f"PacketUP не принял заказ ({err[:80]})")
+                if _pup_sleep(invoice_id, _pup_wait(started)):
+                    return _pup_stopped(invoice_id, title)
+                attempt += 1
+                continue
+            _set_status(invoice_id, status="manual", error=err[:300])
+            _notify(f"❗ Заказ {invoice_id}: {title} — PacketUP HUB не принял заказ: {err}. Выдайте вручную.")
+            return
+        order_id = order.get("id") or order.get("order_id")
+        last = {"data": order}
 
+        def status_now():
+            data = packetup.get_order(order_id) or {}
+            last["data"] = data
+            return data.get("status")
+
+        status = str(order.get("status") or "").upper()
+        if status not in PUP_FINAL:
+            status = _poll(status_now, PUP_FINAL, label=f"Заказ {invoice_id}")
+        else:
+            try:
+                status_now()
+            except Exception:
+                pass
+        data = last["data"] or {}
+        order_no = data.get("number") or order_id
+        codes = [str(it.get("code") or it.get("pin") or it.get("claim_url"))
+                 for it in data.get("items") or []
+                 if str(it.get("status") or "").lower() == "delivered" and (it.get("code") or it.get("pin") or it.get("claim_url"))]
+        if codes:
+            break
+        reasons = ", ".join(str(it.get("failure_reason")) for it in data.get("items") or [] if it.get("failure_reason"))
+        if status == "TIMEOUT":
+            _set_status(invoice_id, status="manual", error=f"PacketUP {order_id}: нет итога")
+            _notify(f"❗ Заказ {invoice_id}: {title} — PacketUP HUB, заказ {order_no} так и не завершился. "
+                    f"Проверьте его в кабинете PacketUP и выдайте вручную.")
+            return
+        _set_status(invoice_id, pup_attempt_final=True)
+        retry = status == "FAILED" and PUP_RETRY_RE.search(reasons or str(data.get("failure_reason") or ""))
+        if retry and time.time() + _pup_wait(started) <= deadline:
+            oos_notice(f"у PacketUP нет в наличии (заказ {order_no}: {reasons or status})")
+            if _pup_sleep(invoice_id, _pup_wait(started)):
+                return _pup_stopped(invoice_id, title)
+            attempt += 1
+            continue
+        tried = (f" Пробовал {attempt} раз за {max(1, int((time.time() - started) // 60))} мин — так и не появилось."
+                 if attempt > 1 and retry else "")
+        _set_status(invoice_id, status="manual", error=f"PacketUP {order_id}: {status}")
+        _notify(f"❗ Заказ {invoice_id}: {title} — PacketUP HUB, заказ {order_no}: статус {status}"
+                + (f" ({reasons})" if reasons else "") + f", ключ не получен.{tried} Деньги за невыданное PacketUP "
+                f"возвращает. Выдайте вручную (или позже повторите /crew {invoice_id}).")
+        return
+
+    # ключи записаны до отправки: если чат GGSel не примет сообщение, повтор дошлёт их же, а не купит новые
+    _set_status(invoice_id, pup_codes=codes, pup_order_no=order_no, pup_codes_sent=False)
+    _pup_send(invoice_id, product, codes, qty, label, order_no, margin, attempt)
 
 CREW_CARD = "105391677"   # карточка с настройками набора Fortnite Crew (товар PacketUP, текст инструкции)
 # В-баксы пишут как угодно: V-БАКСЫ (латинская V + кириллица), В-баксы, V-Bucks, vbucks, вбаксы, «Баксы Фортнайт»…
@@ -3027,6 +3148,16 @@ def crew_hint(invoice_id, name):
         return
     _notify(f"🎮 Заказ {inv}: «{str(name)[:80]}» — эту карточку бот сам не выдаёт.\n"
             f"Если покупателю нужен набор Fortnite Crew, выдать ключ с инструкцией: /crew {inv}")
+
+
+def crew_stop(invoice_id):
+    """/crew НОМЕР стоп — прекратить повторные попытки купить ключ (например, выдали вручную)."""
+    inv = str(invoice_id)
+    rec = _get_record(inv) or {}
+    if rec.get("status") not in ("new", "in_progress"):
+        return f"По заказу {inv} бот сейчас ничего не покупает."
+    _set_status(inv, pup_stop=True)
+    return f"⏹ Заказ {inv}: остановлю повторы — новых покупок по нему не будет (текущую попытку бот доведёт до итога)."
 
 
 def crew_manual(invoice_id, info, qty=None, force=False):
@@ -3076,8 +3207,13 @@ def crew_manual(invoice_id, info, qty=None, force=False):
     info = dict(info)
     info["cnt_goods"] = int(qty)
     info["_product_name"] = name
+    # исход прошлой попытки запоминаем до сброса ошибки: отклонённый заказ PacketUP тем же ключом не повторяем
+    prev = int(rec.get("pup_attempt") or (1 if rec.get("buy_started") else 0))
+    final = bool(rec.get("pup_attempt_final")
+                 or re.search(r"PacketUP \S+: (FAILED|PARTIAL|COMPLETED)", str(rec.get("error") or "")))
     _set_status(inv, status="new", product_id=str(info.get("item_id") or rec.get("product_id") or ""),
-                config_key=CREW_CARD, manual_crew=True, error=None)
+                config_key=CREW_CARD, manual_crew=True, error=None, pup_stop=False, pup_oos_noticed=False,
+                pup_retry_until=None, pup_attempt=prev or None, pup_attempt_final=final)
     threading.Thread(target=_deliver_safe, args=(inv, product, info), daemon=True).start()
     many = f"{qty} ключа" if 2 <= int(qty) <= 4 else (f"{qty} ключей" if int(qty) > 4 else "ключ")
     dry = " (🧪 тестовый режим — только покажу, что купил бы)" if _mix_dry(product) else ""

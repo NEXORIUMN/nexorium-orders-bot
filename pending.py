@@ -821,7 +821,8 @@ HELP = (
     "/code 12345678 — выдать код (PSN и т.п.), не дожидаясь «Готов»; если код уже куплен, но не распознан — дослать его\n"
     "/chat 12345678 — что бот видит в чате заказа и статус автовыдачи\n"
     "/crew 12345678 — выдать набор Fortnite Crew по заказу с любой карточки: бот купит ключ в PacketUP и отправит "
-    "покупателю инструкцию (/crew 12345678 2 — два ключа)\n"
+    "покупателю инструкцию (/crew 12345678 2 — два ключа). Нет в наличии — бот пробует снова до часа; "
+    "/crew 12345678 стоп — остановить\n"
     "/pup fortnite crew — поиск в каталоге PacketUP HUB, без покупки\n"
     "/fncheck FNCREW-XXXX-XXXX-XXXX — статус ключа на bypriceactivate.pro (зачислен или нет)\n"
     "/epinorder 145018 — заказ EpinBy: статус и что бот видит в поле с кодом\n"
@@ -1082,9 +1083,14 @@ def _handle_message(msg):
         q = re.search(r"(?<!\d)([1-9])(?!\d)", rest)
         force = bool(re.search(r"!|\b(да|force|точно)\b", rest.lower()))
 
+        stop = bool(re.search(r"\b(стоп|stop|отмена|cancel)\b", rest.lower()))
+
         def work_crew():
             import autodelivery
             try:
+                if stop:
+                    _send(chat_id, html.escape(autodelivery.crew_stop(inv)), reply_to=msg.get("message_id"))
+                    return
                 info = _h["get_order_info"](inv)
                 text = autodelivery.crew_manual(inv, info, int(q.group(1)) if q else None, force=force)
             except Exception as e:

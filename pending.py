@@ -68,6 +68,7 @@ COMMANDS_STOCKADD = ("stockadd", "взапас")
 COMMANDS_STOCKDEL = ("stockdel",)
 COMMANDS_TOSTOCK = ("tostock",)
 COMMANDS_PROMO = ("promo", "промо")
+COMMANDS_CREW = ("crew", "крю", "отряд")
 
 
 def _chat_text(inv):
@@ -819,6 +820,8 @@ HELP = (
     "/product 105388305 — карточка GGSel: опции, варианты и проверка автовыдачи\n"
     "/code 12345678 — выдать код (PSN и т.п.), не дожидаясь «Готов»; если код уже куплен, но не распознан — дослать его\n"
     "/chat 12345678 — что бот видит в чате заказа и статус автовыдачи\n"
+    "/crew 12345678 — выдать набор Fortnite Crew по заказу с любой карточки: бот купит ключ в PacketUP и отправит "
+    "покупателю инструкцию (/crew 12345678 2 — два ключа)\n"
     "/pup fortnite crew — поиск в каталоге PacketUP HUB, без покупки\n"
     "/fncheck FNCREW-XXXX-XXXX-XXXX — статус ключа на bypriceactivate.pro (зачислен или нет)\n"
     "/epinorder 145018 — заказ EpinBy: статус и что бот видит в поле с кодом\n"
@@ -925,7 +928,7 @@ def _handle_message(msg):
              or cmd in COMMANDS_STARS or cmd in COMMANDS_EPIN or cmd in COMMANDS_PRODUCT
              or cmd in COMMANDS_CODE or cmd in COMMANDS_CHAT or cmd in COMMANDS_PUP or cmd in COMMANDS_FNCHECK
              or cmd in COMMANDS_EPORDER or cmd in COMMANDS_STOCK or cmd in COMMANDS_STOCKADD
-             or cmd in COMMANDS_STOCKDEL or cmd in COMMANDS_TOSTOCK or cmd in COMMANDS_PROMO
+             or cmd in COMMANDS_STOCKDEL or cmd in COMMANDS_TOSTOCK or cmd in COMMANDS_PROMO or cmd in COMMANDS_CREW
              or cmd in ("start", "help"))
     if not known:
         return
@@ -1067,6 +1070,27 @@ def _handle_message(msg):
                 text = f"❌ /epin: ошибка {_hide(e)[:200]}"
             _send(chat_id, html.escape(text)[:4000], reply_to=msg.get("message_id"))
         threading.Thread(target=work_epin, daemon=True).start()
+        return
+    if cmd in COMMANDS_CREW:
+        m = re.search(r"\d{5,}", args)
+        if not m:
+            _send(chat_id, "Напишите номер заказа: /crew 12345678 (или /crew 12345678 2 — два ключа)",
+                  reply_to=msg.get("message_id"))
+            return
+        inv = m.group(0)
+        rest = args[:m.start()] + " " + args[m.end():]
+        q = re.search(r"(?<!\d)([1-9])(?!\d)", rest)
+        force = bool(re.search(r"!|\b(да|force|точно)\b", rest.lower()))
+
+        def work_crew():
+            import autodelivery
+            try:
+                info = _h["get_order_info"](inv)
+                text = autodelivery.crew_manual(inv, info, int(q.group(1)) if q else None, force=force)
+            except Exception as e:
+                text = f"❌ /crew: ошибка {_hide(e)[:200]}"
+            _send(chat_id, html.escape(text), reply_to=msg.get("message_id"))
+        threading.Thread(target=work_crew, daemon=True).start()
         return
     if cmd in COMMANDS_STARS:
         inv = re.sub(r"\D", "", args)

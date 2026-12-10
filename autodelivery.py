@@ -430,6 +430,7 @@ def start(sale, info, invoice_id, product_id):
     if not product:
         key = _match_by_title(sale_name)
         if not key:
+            crew_hint(invoice_id, sale_name)
             return False
         product = _config["ggsel_products"][key]
         if not _get_record(invoice_id):
@@ -3008,6 +3009,78 @@ def _deliver_packetup(invoice_id, product, info, resume=None):
     _notify(f"✅ Заказ {invoice_id} выдан автоматически: {title} — ключ с инструкцией отправлен покупателю "
             f"({', '.join(_mask(c) for c in codes)}).\nPacketUP HUB: {label}, заказ {data.get('number') or order_id}"
             f"{margin}{partial}{bal_line}")
+
+
+CREW_CARD = "105391677"   # карточка с настройками набора Fortnite Crew (товар PacketUP, текст инструкции)
+_CREW_TITLE_RE = re.compile(r"fortnite|фортнайт|crew|отряд|\bкрю\b|v-?bucks?|в-?бакс", re.I)
+_crew_hinted = set()
+
+
+def crew_hint(invoice_id, name):
+    """Заказ с карточки, которой нет в настройках, но по названию похоже на Fortnite — подсказать /crew."""
+    inv = str(invoice_id)
+    if inv in _crew_hinted or not _CREW_TITLE_RE.search(str(name or "")):
+        return
+    _crew_hinted.add(inv)
+    if CREW_CARD not in (_config or {}).get("ggsel_products", {}):
+        return
+    _notify(f"🎮 Заказ {inv}: «{str(name)[:80]}» — эту карточку бот сам не выдаёт.\n"
+            f"Если покупателю нужен набор Fortnite Crew, выдать ключ с инструкцией: /crew {inv}")
+
+
+def crew_manual(invoice_id, info, qty=None, force=False):
+    """
+    Команда /crew <номер> [кол-во]: купить ключ Fortnite Crew в PacketUP HUB и отправить покупателю инструкцию —
+    для заказа с любой карточки, в том числе той, что бот не знает. Ответ сразу, итог — обычным отчётом в группу.
+    """
+    inv = str(invoice_id)
+    if _config is None:
+        load_config()
+    product = (_config or {}).get("ggsel_products", {}).get(CREW_CARD)
+    if not product or product.get("kind") != "packetup_code":
+        return f"Нет настроек набора Fortnite Crew (карточка {CREW_CARD} в products.json)."
+    if not packetup.configured():
+        return "PacketUP HUB не подключён — в Railway нет " + ", ".join(packetup.missing())
+    if not info:
+        return f"Заказ {inv} не найден на GGSel (или GGSel не ответил) — проверьте номер."
+    # в подробностях заказа вместо названия бывает код — смотрим ещё название карточки
+    names = [str(info.get("name") or "")]
+    fn = _hooks.get("product_data")
+    if info.get("item_id") and fn:
+        try:
+            names.append(str((fn(info["item_id"]) or {}).get("name") or ""))
+        except Exception:
+            pass
+    names = [n for n in names if n.strip()]
+    name = next((n for n in names if _CREW_TITLE_RE.search(n)), names[-1] if names else "")
+    rec = _get_record(inv) or {}
+    if rec.get("status") == "done":
+        return f"Заказ {inv} уже выдан ботом — повторно не покупаю."
+    if rec.get("status") in ("new", "in_progress"):
+        return f"Заказ {inv} уже в работе — дождитесь результата."
+    if rec.get("config_key") and rec.get("config_key") != CREW_CARD and not force:
+        return (f"Заказ {inv} бот выдавал как другой товар ({rec.get('config_key')}). "
+                f"Если точно нужен ключ Crew: /crew {inv} !")
+    if name and not _CREW_TITLE_RE.search(name) and not force:
+        return f"Заказ {inv} — «{name[:80]}», не похоже на Fortnite. Если точно нужен ключ Crew: /crew {inv} !"
+    try:
+        cnt = int(float(info.get("cnt_goods") or 1))
+    except (TypeError, ValueError):
+        cnt = 1
+    max_qty = int(product.get("max_qty", 5))
+    if qty is None:
+        qty = cnt if 1 <= cnt <= max_qty else 1
+    if not 1 <= int(qty) <= max_qty:
+        return f"Количество ключей — от 1 до {max_qty}."
+    info = dict(info)
+    info["cnt_goods"] = int(qty)
+    info["_product_name"] = name
+    _set_status(inv, status="new", product_id=str(info.get("item_id") or rec.get("product_id") or ""),
+                config_key=CREW_CARD, manual_crew=True, error=None)
+    threading.Thread(target=_deliver_safe, args=(inv, product, info), daemon=True).start()
+    many = f"{qty} ключа" if 2 <= int(qty) <= 4 else (f"{qty} ключей" if int(qty) > 4 else "ключ")
+    dry = " (🧪 тестовый режим — только покажу, что купил бы)" if _mix_dry(product) else ""
+    return f"⏳ Заказ {inv}: покупаю {many} Fortnite Crew в PacketUP и отправлю покупателю инструкцию{dry}. Итог пришлю сюда."
 
 
 MSG_ACTIVATED = (

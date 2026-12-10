@@ -91,7 +91,7 @@ POLL_EVERY = 15          # секунд между проверками стат
 POLL_TIMEOUT = float(os.getenv("SUPPLIER_WAIT_HOURS", "24")) * 3600
 WAIT_NOTICE = 20 * 60    # через сколько написать в группу «жду ответа, не выдавайте вручную»
 NET_RETRIES = 20         # повторы создания заказа при обрыве связи (тот же ключ — дубля нет), ~30 мин
-EP_DONE = {"COMPLETED", "SUCCESS", "DELIVERED"}
+EP_DONE = {"COMPLETED", "SUCCESS", "DELIVERED", "DONE", "FULFILLED", "FINISHED", "SUCCESSFUL", "COMPLETE"}
 EP_FAILED = {"FAILED", "CANCELED", "CANCELLED", "REFUNDED", "REJECTED", "EXPIRED"}
 ALT_PRICE_LIMIT = 1.3    # запасной товар EpinBy из другой категории — не дороже основного на 30%
 
@@ -1095,7 +1095,7 @@ def _buy_ids_ex(invoice_id, idx, label, ids, player_id, server_id=None):
     return False, None, "; ".join(errors) or last_err, True
 
 
-def _poll(get_status, final, label="", notice=None):
+def _poll(get_status, final, label="", notice=None, notice_after=None):
     """
     Ждёт окончательного статуса заказа у поставщика (до POLL_TIMEOUT).
     Сначала проверяет часто, потом реже. Через WAIT_NOTICE один раз зовёт notice(минуты).
@@ -1117,7 +1117,7 @@ def _poll(get_status, final, label="", notice=None):
         elapsed = time.time() - start
         if elapsed > POLL_TIMEOUT:
             return "TIMEOUT"
-        if notice and not noticed and elapsed > WAIT_NOTICE:
+        if notice and not noticed and elapsed > (WAIT_NOTICE if notice_after is None else notice_after):
             noticed = True
             try:
                 notice(int(elapsed // 60))
@@ -2383,6 +2383,17 @@ def _voucher_codes(data):
     return out
 
 
+def _strong_codes(codes):
+    """Только то, что точно похоже на код (PSN XXXX-XXXX-XXXX, Apple X1Y2…: от 10 знаков, буквы и цифры) —
+    чтобы не принять за код «200 TRY» и т. п. в ответе по ещё не выполненному заказу."""
+    out = []
+    for c in codes or []:
+        bare = re.sub(r"[\s-]", "", str(c))
+        if len(bare) >= 10 and re.search(r"[A-Za-z]", bare) and re.search(r"\d", bare):
+            out.append(c)
+    return out
+
+
 def _voucher_raw(data):
     """Поля ответа EpinBy, где может лежать код, — как есть (для ручной выдачи и разбора)."""
     data = data if isinstance(data, dict) else {}
@@ -2980,15 +2991,34 @@ def _deliver_voucher(invoice_id, product, info, resume=None):
             _notify(f"❗ Заказ {invoice_id}: {title} {total} — EpinBy не принял заказ кода {value}: {err}."
                     f"{got_line}\nДоделайте вручную." + _balance_line())
             return
-        order_id = order.get("order_id")
+        order_id = order.get("order_id") or order.get("id")
         last = {"data": order}
+        poll_err = {"text": None}
 
         def status_now(oid=order_id):
-            data = epinby_get(f"/order/{oid}") or {}
+            try:
+                data = epinby_get(f"/order/{oid}") or {}
+            except Exception as e:
+                poll_err["text"] = _hide(e)[:120]
+                raise
+            poll_err["text"] = None
             last["data"] = data
+            st = str(data.get("status") or "").upper()
+            # код уже в ответе, а статус у EpinBy подписан иначе (processing / свой вариант) — забираем код
+            if st not in EP_DONE | EP_FAILED and _strong_codes(_voucher_codes(data)):
+                return "COMPLETED"
             return data.get("status")
 
-        status = _poll(status_now, EP_DONE | EP_FAILED, label=f"Заказ {invoice_id}")
+        def wait_notice(minutes, oid=order_id, value=value):
+            st = (last["data"] or {}).get("status") or "?"
+            err = f"; запрос статуса не проходит: {poll_err['text']}" if poll_err["text"] else ""
+            _notify(f"⏳ Заказ {invoice_id}: {title} {total} — EpinBy #{oid} (код {value}) уже {minutes} мин без кода "
+                    f"(статус «{st}»{err}). Бот ждёт и сам отправит код, как только EpinBy его отдаст. "
+                    f"Если код уже виден в кабинете EpinBy, его можно отправить покупателю вручную "
+                    f"(тогда бот позже пришлёт ему тот же код ещё раз).\nЧто видит бот: /epinorder {oid}")
+
+        status = _poll(status_now, EP_DONE | EP_FAILED, label=f"Заказ {invoice_id}", notice=wait_notice,
+                       notice_after=180)
         if status not in EP_DONE:
             alt = g2_instead(value, item) if status in EP_FAILED else None   # TIMEOUT — EpinBy ещё может выдать
             if alt:

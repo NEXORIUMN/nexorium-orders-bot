@@ -358,7 +358,7 @@ def main():
     autodelivery.setup(notify=notify, send_chat=send_chat, hide=hide, product_data=get_product_data,
                        read_chat=read_chat, read_chat_error=read_chat_error)
     try:
-        review_promo.setup(notify=notify, send_chat=send_chat,
+        review_promo.setup(notify=notify, send_chat=send_chat, read_chat=read_chat,
                            config=(autodelivery._config or {}).get("review_promo"))
     except Exception as e:
         print("Промокоды за отзывы: не запустились", hide(e)[:200])

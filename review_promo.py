@@ -1,7 +1,10 @@
 """
-Промокод за отзыв 5⭐: бот находит в кабинете GGSel заказы с оценкой 5 и текстом отзыва,
-создаёт для каждого новый одноразовый промокод (3%, бессрочный, ко всем товарам)
-и отправляет его покупателю в чат заказа.
+Промокод за отзыв 5⭐: бот находит в кабинете GGSel заказы с оценкой 5, создаёт новый одноразовый
+промокод (3%, бессрочный, ко всем товарам) и отправляет его покупателю в чат заказа.
+
+С need_request (по умолчанию включено) промокод получает только тот, кто сам попросил его в чате заказа:
+«ХОЧУ ПРОМО», «промик», «промокод» и т. п. Заказ с отзывом 5⭐ ждёт такого сообщения wait_days дней,
+порядок не важен — просьба, написанная до отзыва, тоже считается.
 
 Работает через кабинет продавца (нужен GGSEL_CABINET_COOKIES, как для /pending).
 Настройки — products.json → review_promo.
@@ -30,6 +33,9 @@ DEFAULTS = {
     "check_every": 180,     # сек между проверками отзывов
     "scan": 100,            # сколько последних заказов с оценкой 5 смотреть
     "max_per_cycle": 10,    # больше новых отзывов за раз — подозрительно (сбой), не рассылаем
+    "need_request": True,   # промокод только тем, кто написал в чат «ХОЧУ ПРОМО» и т. п.
+    "wait_days": 14,        # сколько дней после отзыва ждать такой просьбы
+    "chat_per_cycle": 20,   # не больше стольких чатов читать за одну проверку
 }
 
 MSG_PROMO = (
@@ -41,10 +47,14 @@ MSG_PROMO = (
 PROMO_MARK = "@@PROMO@@"
 LINE_AUTO = ("🎁 За отзыв на 5⭐ — промокод на скидку {discount}% на следующую покупку. "
              "Он придёт в этот чат автоматически.")
+LINE_REQUEST = ("🎁 Промокод на скидку {discount}% на следующую покупку: оставьте отзыв на 5⭐ и напишите в этот чат "
+                "«ХОЧУ ПРОМО» — промокод придёт автоматически.")
+# просьба покупателя: «хочу промо», «промик», «промокод», «promo», «хочу скидку»…
+_REQUEST_RE = re.compile(r"(?<![а-яa-z])пр[оа]м|promo|хочу\s*скидк", re.I)
 LINE_MANUAL = ("🎁 За отзыв — промокод на скидку {discount}% на следующую покупку: оставьте отзыв и напишите "
                "менеджеру в чат «ХОЧУ ПРОМО».")
 
-_hooks = {"notify": None, "send_chat": None}
+_hooks = {"notify": None, "send_chat": None, "read_chat": None}
 _cfg = dict(DEFAULTS)
 _lock = threading.Lock()
 _status = {"auth_broken": False, "last_ok": None, "last_error": None, "started": False}
@@ -52,8 +62,8 @@ _status = {"auth_broken": False, "last_ok": None, "last_error": None, "started":
 
 # ---------------------------------------------------------------- настройка и состояние
 
-def setup(notify, send_chat, config=None):
-    _hooks.update(notify=notify, send_chat=send_chat)
+def setup(notify, send_chat, config=None, read_chat=None):
+    _hooks.update(notify=notify, send_chat=send_chat, read_chat=read_chat)
     _cfg.clear()
     _cfg.update(DEFAULTS)
     _cfg.update(config or {})
@@ -66,6 +76,8 @@ def setup(notify, send_chat, config=None):
         disc = cab.MAX_PROMO_DISCOUNT
     _cfg["discount_percent"] = int(disc) if disc == int(disc) else disc
     _cfg["activation_limit"] = cab.MAX_PROMO_ACTIVATIONS
+    if _cfg.get("need_request") and not read_chat:
+        print("Промокоды за отзывы: нет чтения чата — промокоды только по команде /promo.")
     if not _cfg.get("enabled"):
         print("Промокоды за отзывы выключены (products.json → review_promo.enabled).")
         return
@@ -79,14 +91,16 @@ def setup(notify, send_chat, config=None):
 
 def active():
     """Работает ли автоматическая выдача прямо сейчас (для текста покупателю)."""
-    return bool(_cfg.get("enabled")) and cab.configured() and not _status["auth_broken"]
+    return bool(_cfg.get("enabled")) and cab.configured() and not _status["auth_broken"] \
+        and (not _cfg.get("need_request") or bool(_hooks.get("read_chat")))
 
 
 def fill(text):
     """Подставляет в сообщение покупателю строку про промокод: «придёт автоматически» или «напишите менеджеру»."""
     if PROMO_MARK not in str(text):
         return text
-    line = (LINE_AUTO if active() else LINE_MANUAL).format(discount=_cfg.get("discount_percent", 3))
+    auto = LINE_REQUEST if _cfg.get("need_request") else LINE_AUTO
+    line = (auto if active() else LINE_MANUAL).format(discount=_cfg.get("discount_percent", 3))
     return str(text).replace(PROMO_MARK, line)
 
 
@@ -134,6 +148,34 @@ def _text_ok(text):
 def _short(text, n=80):
     text = re.sub(r"\s+", " ", str(text or "")).strip()
     return text if len(text) <= n else text[:n - 1] + "…"
+
+
+def wants_promo(text):
+    """Похоже ли сообщение покупателя на просьбу о промокоде."""
+    return bool(_REQUEST_RE.search(str(text or "").lower().replace("ё", "е")))
+
+
+def _is_buyer(msg):
+    return str(msg.get("buyer")).lower() in ("1", "true", "yes") and \
+        str(msg.get("deleted") or "0").lower() in ("0", "false", "none", "")
+
+
+def _find_request(msgs):
+    """Первое сообщение покупателя с просьбой о промокоде или None."""
+    for m in sorted(msgs or [], key=lambda m: int(m.get("id")) if str(m.get("id") or "").isdigit() else 0):
+        if _is_buyer(m) and wants_promo(m.get("message")):
+            return m
+    return None
+
+
+def _next_delay(age):
+    """Как часто перечитывать чат заказа, который ждёт просьбы: первые сутки — каждую проверку, потом реже."""
+    base = max(60, int(_cfg.get("check_every", 180)))
+    if age < 86400:
+        return base
+    if age < 3 * 86400:
+        return max(base, 900)
+    return max(base, 3600)
 
 
 # ---------------------------------------------------------------- проверка отзывов
@@ -191,6 +233,9 @@ def once():
            and int(o.get("review_score") or 0) >= int(_cfg["min_score"])
            and str(o.get("status") or "paid") == "paid"]
     new.sort(key=lambda o: str(o.get("payment_date") or o.get("created_at") or ""))
+    if _cfg.get("need_request"):
+        _once_request(new, pending)
+        return
     if len(new) > int(_cfg["max_per_cycle"]) and not pending:
         with _lock:
             state = _load()
@@ -217,6 +262,73 @@ def once():
             _fail(num, e)
 
 
+def _once_request(new, pending):
+    """Режим «по просьбе»: отзывы 5⭐ ждут сообщения «ХОЧУ ПРОМО» в чате заказа."""
+    now = time.time()
+    with _lock:
+        state = _load()
+        wait = state.setdefault("wait", {})
+        newly = [str(o.get("number") or o.get("id")) for o in new]
+        newly = [n for n in newly if n not in wait and n not in state["pending"]]
+        if len(newly) > int(_cfg["max_per_cycle"]):
+            for n in newly:
+                state["done"].setdefault(n, {"skip": "слишком много сразу", "ts": now})
+            _save(state)
+            _notify(f"⚠️ Промокоды за отзывы: сразу {len(newly)} новых отзывов 5⭐ — похоже на сбой, их чаты не "
+                    f"проверяю. Если кто-то просит промокод — /promo НОМЕР_ЗАКАЗА.")
+            newly = []
+        for n in newly:
+            wait[n] = {"first": now, "next": now}
+        days = float(_cfg.get("wait_days", 14))
+        expired = [n for n, w in wait.items() if now - float((w or {}).get("first") or now) > days * 86400]
+        for n in expired:
+            wait.pop(n, None)
+            state["done"].setdefault(n, {"skip": "не просил промокод", "ts": now})
+        _save(state)
+        wait = dict(wait)
+
+    # промокод уже создан, но не отправлен — довести до конца
+    for num in list(pending):
+        try:
+            _handle(num, why=(pending[num] or {}).get("why"))
+        except cab.CabinetAuthError as e:
+            _auth_failed(e)
+            return
+        except Exception as e:
+            _status["last_error"] = f"заказ {num}: {cab._hide(e)[:150]}"
+            print("Промокоды за отзывы:", _status["last_error"])
+            _fail(num, e)
+
+    read = _hooks.get("read_chat")
+    if not read:
+        return
+    with _lock:
+        in_work = set(_load()["pending"])
+    due = sorted((n for n, w in wait.items() if n not in in_work and float((w or {}).get("next") or 0) <= now),
+                 key=lambda n: float((wait[n] or {}).get("next") or 0))[:int(_cfg.get("chat_per_cycle", 20))]
+    for num in due:
+        first = float((wait[num] or {}).get("first") or now)
+        msgs = read(num)
+        req = _find_request(msgs) if msgs is not None else None
+        if not req:
+            delay = max(60, int(_cfg.get("check_every", 180))) if msgs is None else _next_delay(now - first)
+            with _lock:
+                state = _load()
+                if num in state.get("wait", {}):
+                    state["wait"][num]["next"] = now + delay
+                    _save(state)
+            continue
+        try:
+            _handle(num, why=f"отзыв 5⭐ и просьба в чате «{_short(req.get('message'), 40)}»")
+        except cab.CabinetAuthError as e:
+            _auth_failed(e)
+            return
+        except Exception as e:
+            _status["last_error"] = f"заказ {num}: {cab._hide(e)[:150]}"
+            print("Промокоды за отзывы:", _status["last_error"])
+            _fail(num, e)
+
+
 FAIL_LIMIT = 3
 
 
@@ -231,6 +343,7 @@ def _fail(num, e):
         if n >= FAIL_LIMIT:
             fails.pop(num, None)
             state["pending"].pop(num, None)
+            state.get("wait", {}).pop(num, None)
             rec = {"skip": "ошибка", "error": err, "ts": time.time()}
             if pend.get("active"):
                 rec.update(code=pend["code"], promo_id=pend.get("id"), sent=False)
@@ -263,6 +376,11 @@ def _handle(num, force=False, why=None):
         score, text = int(detail.get("review_score") or 0), str(detail.get("review_text") or "").strip()
         if not force:
             if score < int(_cfg["min_score"]):
+                with _lock:
+                    state = _load()
+                    if state.get("wait", {}).pop(num, None) is not None:
+                        state["done"][num] = {"skip": f"оценка {score or 'нет'}", "ts": time.time()}
+                        _save(state)
                 return f"Заказ {num}: оценка {score or 'нет'} — промокод не положен."
             if int(_cfg.get("min_text") or 0) > 0 and not _text_ok(text):
                 with _lock:
@@ -271,7 +389,7 @@ def _handle(num, force=False, why=None):
                     _save(state)
                 return f"Заказ {num}: отзыв 5⭐ без текста — промокод не выдаю."
         pend = cab.promo_prepare(_cfg["discount_percent"], _cfg["activation_limit"], _starts_at())
-        pend.update(text=text, ts=time.time())
+        pend.update(text=text, ts=time.time(), why=why)
         with _lock:
             state = _load()
             state["pending"][num] = pend
@@ -303,9 +421,10 @@ def _handle(num, force=False, why=None):
         state = _load()
         state["pending"].pop(num, None)
         state.get("fails", {}).pop(num, None)
+        state.get("wait", {}).pop(num, None)
         state["done"][num] = {"code": code, "promo_id": pend["id"], "ts": time.time(), "text": _short(text, 200)}
         _save(state)
-    reason = why or (f"отзыв 5⭐ «{_short(text)}»" if text else "отзыв 5⭐ без текста")
+    reason = why or pend.get("why") or (f"отзыв 5⭐ «{_short(text)}»" if text else "отзыв 5⭐ без текста")
     _notify(f"🎁 Заказ {num}: {reason} — создан промокод {code} ({_cfg['discount_percent']}%, "
             f"{_cfg['activation_limit']} активация) и отправлен покупателю в чат.")
     return f"✅ Заказ {num}: промокод {code} создан и отправлен покупателю."
@@ -332,8 +451,11 @@ def status_line():
         return "🎁 Промокоды за отзывы: выключены"
     if not cab.configured():
         return "🎁 Промокоды за отзывы: не работают — в Railway нет GGSEL_CABINET_COOKIES"
-    return (f"🎁 Промокоды за отзывы 5⭐: включены ({_cfg['discount_percent']}%, {_cfg['activation_limit']} активация, "
-            f"проверка каждые {int(_cfg['check_every']) // 60} мин)")
+    if _cfg.get("need_request") and not _hooks.get("read_chat"):
+        return "🎁 Промокоды за отзывы: только вручную (/promo) — бот не может читать чаты"
+    how = " по просьбе «ХОЧУ ПРОМО» в чате" if _cfg.get("need_request") else ""
+    return (f"🎁 Промокоды за отзывы 5⭐{how}: включены ({_cfg['discount_percent']}%, {_cfg['activation_limit']} "
+            f"активация, проверка каждые {int(_cfg['check_every']) // 60} мин)")
 
 
 def status():
@@ -354,5 +476,7 @@ def status():
         lines.append("Последние промокоды: " + ", ".join(f"{v['code']} → заказ {k}" for k, v in given))
     if state["pending"]:
         lines.append("В работе: " + ", ".join(state["pending"]))
+    if _cfg.get("need_request") and state.get("wait"):
+        lines.append(f"Отзыв 5⭐ есть, ждут просьбы «ХОЧУ ПРОМО»: {len(state['wait'])} заказ(ов)")
     lines.append("Выдать вручную: /promo НОМЕР_ЗАКАЗА")
     return "\n".join(lines)

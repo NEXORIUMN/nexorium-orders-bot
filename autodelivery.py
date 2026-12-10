@@ -2085,9 +2085,9 @@ def _voucher_resend(invoice_id, rec):
     held = [e["code"] for e in rec.get("stock_codes") or [] if e.get("code")]
     got = {}
     for g in rec.get("got") or []:
-        if g.get("code") and not g.get("g2_order"):
+        if g.get("code") and not (g.get("g2_order") or g.get("pup_order")):
             got.setdefault(str(g.get("ep_order")), []).append(g["code"])
-    g2_codes = [g["code"] for g in rec.get("got") or [] if g.get("code") and g.get("g2_order")]
+    g2_codes = [g["code"] for g in rec.get("got") or [] if g.get("code") and (g.get("g2_order") or g.get("pup_order"))]
     ids = [str(x) for x in rec.get("ep_orders") or []] or re.findall(r"EpinBy #(\d+)", str(rec.get("error") or ""))
     buy = rec["buy_plan"] if rec.get("buy_plan") is not None else (rec.get("plan") or [])
     if not ids and buy and not g2_codes:
@@ -2279,6 +2279,122 @@ def _g2_voucher_catalog(product):
     return by_value
 
 
+def _pup_voucher_catalog(product):
+    """Коды PacketUP HUB (если в карточке pup_codes: true — основной поставщик): {номинал: [товары по цене]}.
+    Только товары-коды (не пополнения по ID и не claim-ссылки). Вид товаров — как у EpinBy: {id, sku, name, price, _src}."""
+    if not product.get("pup_codes") or not packetup.configured():
+        return {}
+    rules = dict(product)
+    if product.get("pup_match"):
+        rules["voucher_match"] = product["pup_match"]
+    if product.get("pup_exclude"):
+        rules["voucher_exclude"] = product["pup_exclude"]
+    rx = re.compile(product.get("voucher_regex") or r"(\d[\d\s]*)\s*(?:tl|try|₺)", re.I)
+    unit_rx = product.get("_unit_detect") or re.escape(str(product.get("unit") or "")) or None
+    by_value = {}
+    for it in packetup.products():
+        kind = str(it.get("kind") or it.get("type") or "code").lower()
+        if kind not in ("code", "codes", "voucher", "pin", "gift_card", "giftcard", "key"):
+            continue
+        if it.get("available") is False or str(it.get("available")).lower() in ("0", "false"):
+            continue
+        name = str(it.get("name") or "")
+        text = f"{it.get('category') or ''} {it.get('product') or ''} {name} {it.get('region') or ''}"
+        if not _voucher_text_ok(rules, text):
+            continue
+        denom = str(it.get("denomination") or "")
+        value = _rx_int(rx.search(f"{name} {denom}"))
+        if not value and re.fullmatch(r"\d[\d\s.,]*", denom.strip()) and unit_rx and re.search(unit_rx, text, re.I):
+            value = _rx_int(re.search(r"(.+)", denom.strip()))   # «denomination: 800» у товара «Roblox · Robux»
+        if not value:
+            continue
+        try:
+            price = float(it.get("price"))
+        except (TypeError, ValueError):
+            continue
+        by_value.setdefault(value, []).append({"id": it.get("sku"), "sku": it.get("sku"), "name": name or it.get("sku"),
+                                               "price": price, "_src": "pup"})
+    for value in by_value:
+        by_value[value].sort(key=lambda x: float(x.get("price") or 1e9))
+    return by_value
+
+
+def _pup_voucher_catalog_safe(product):
+    try:
+        return _pup_voucher_catalog(product), None
+    except Exception as e:
+        return {}, _hide(e)[:120]
+
+
+def _pup_buy_code(invoice_id, idx, value, item):
+    """Купить один код в PacketUP HUB. Номер заказа и исход пишутся в журнал: после перезапуска — тот же заказ
+    (тот же ключ идемпотентности), окончательно отклонённый заказ не повторяется.
+    -> (коды, номер заказа, ошибка, исход точно известен: False — заказ мог пройти, к другому поставщику нельзя)."""
+    slots = dict((_get_record(invoice_id) or {}).get("pup_vbuy") or {})
+    slot = dict(slots.get(str(idx)) or {})
+    sku = slot.get("sku") or (item or {}).get("sku") or (item or {}).get("id")
+
+    def save():
+        slots[str(idx)] = slot
+        _set_status(invoice_id, pup_vbuy=slots)
+
+    if slot.get("final"):
+        return [], slot.get("order_no"), slot.get("err") or "PacketUP отказал", True
+    if not sku:
+        return [], None, "нет товара PacketUP для этого номинала", True
+    idem = f"ggsel-{invoice_id}-v{idx}-{value}-pup"
+    oid = slot.get("order_id")
+    if not oid:
+        slot.update(sku=sku, started=slot.get("started") or time.time())
+        save()
+        order, err, network = None, "нет ответа", True
+        for attempt in range(6):
+            try:
+                order = packetup.create_order(sku, idem, quantity=1)
+                break
+            except packetup.PacketUpError as e:
+                err = f"{e.code} {e.message}"
+                network = e.code == "NETWORK" or (e.status or 0) >= 500 or e.status == 429
+                if not network:
+                    if "balance" in str(e.code).lower() or "fund" in str(e.code).lower():
+                        _notify("💸 На балансе PacketUP HUB не хватает денег! Пополните баланс.")
+                    break
+                time.sleep(min(5 * 2 ** attempt, 60))
+        if order is None:
+            if not network:   # PacketUP точно не принял заказ
+                slot.update(final=True, err=f"PacketUP не принял заказ: {err[:120]}")
+                save()
+                return [], None, slot["err"], True
+            return [], None, f"PacketUP не ответил ({err[:120]}) — заказ мог пройти", False
+        oid = order.get("id") or order.get("order_id")
+        slot.update(order_id=oid, order_no=order.get("number") or oid)
+        save()
+    last = {"data": {}}
+
+    def status_now():
+        data = packetup.get_order(oid) or {}
+        last["data"] = data
+        return data.get("status")
+
+    status = _poll(status_now, PUP_FINAL, label=f"Заказ {invoice_id} PacketUP")
+    data = last["data"] or {}
+    order_no = data.get("number") or slot.get("order_no") or oid
+    codes = []
+    for it in data.get("items") or []:
+        if str(it.get("status") or "").lower() == "delivered":
+            c = str(it.get("code") or it.get("pin") or "").strip()
+            if c:
+                codes.extend(_code_from_text(c) or [c])
+    if codes:
+        return codes, order_no, None, True
+    if str(status or "").upper() == "TIMEOUT":
+        return [], order_no, f"PacketUP, заказ {order_no}: нет итога — проверьте его в кабинете PacketUP", False
+    reasons = ", ".join(str(it.get("failure_reason")) for it in data.get("items") or [] if it.get("failure_reason"))
+    slot.update(final=True, order_no=order_no, err=f"PacketUP, заказ {order_no}: {status}" + (f" ({reasons})" if reasons else ""))
+    save()
+    return [], order_no, slot["err"], True
+
+
 def _g2_voucher_catalog_safe(product):
     try:
         return _g2_voucher_catalog(product), None
@@ -2357,6 +2473,13 @@ def _g2_buy_code(invoice_id, idx, value, item):
     if status == "COMPLETED":
         return [], oid, f"G2Bulk выполнил заказ #{oid}, но кода в ответе нет"
     return [], oid, f"G2Bulk, заказ #{oid}: {status}" + (" (деньги вернулись на баланс)" if status == "REFUNDED" else "")
+
+
+def _pup_balance_line():
+    try:
+        return f"\n📦 Баланс PacketUP HUB: ${packetup.balance().get('available')}"
+    except Exception:
+        return ""
 
 
 def _g2_codes(items):
@@ -2880,10 +3003,14 @@ def _deliver_voucher_main(invoice_id, product, info, resume=None):
         paid_usd, paid_kind = _steam_paid_usd(info)
     ep_err = None
     try:
-        by_value = _voucher_catalog(product)
+        ep_by = _voucher_catalog(product)
     except Exception as e:
-        by_value, ep_err = {}, _hide(e)[:150]
-    # запасной поставщик: номиналы, которых нет в наличии у EpinBy, берём в G2Bulk
+        ep_by, ep_err = {}, _hide(e)[:150]
+    # порядок поставщиков: PacketUP (если pup_codes) -> EpinBy -> G2Bulk (номиналы, которых нет у предыдущих)
+    pup_by, pup_err = _pup_voucher_catalog_safe(product)
+    by_value = dict(pup_by)
+    for v, its in ep_by.items():
+        by_value.setdefault(v, its)
     g2_by, g2_err = _g2_voucher_catalog_safe(product)
     for v, its in g2_by.items():
         by_value.setdefault(v, its)
@@ -2935,7 +3062,8 @@ def _deliver_voucher_main(invoice_id, product, info, resume=None):
         if held:
             parts.append(f"из запаса {' + '.join(str(e['value']) for e in held)} {unit} (уже оплачены)")
         if picks:
-            parts.append(" + ".join(f"«{it.get('name')}»{' (G2Bulk)' if it.get('_src') == 'g2' else ''} "
+            parts.append(" + ".join(f"«{it.get('name')}»"
+                                    f"{' (G2Bulk)' if it.get('_src') == 'g2' else ' (PacketUP)' if it.get('_src') == 'pup' else ''} "
                                     f"${float(it.get('price') or 0):.2f}" for it in picks)
                          + f" = ${cost:.2f}")
         return "; ".join(parts) or "—"
@@ -3021,9 +3149,11 @@ def _deliver_voucher_main(invoice_id, product, info, resume=None):
 
     _set_status(invoice_id, status="in_progress", **({"buy_started": True} if buy else {}))
     codes, done_orders, got, g2_orders, serials = [e["code"] for e in held], [], [], [], []
+    pup_orders = []
     rec_now = _get_record(invoice_id) or {}
     g2_started = dict(rec_now.get("g2_buy") or {})    # коды, покупка которых уже начиналась в G2Bulk
     ep_started = dict(rec_now.get("ep_try") or {})    # … и в EpinBy (номер товара EpinBy)
+    pup_started = dict(rec_now.get("pup_vbuy") or {})  # … и в PacketUP
 
     actual = list(picks)   # что купили на самом деле (для отчёта): G2Bulk вместо EpinBy и т. п.
 
@@ -3049,6 +3179,35 @@ def _deliver_voucher_main(invoice_id, product, info, resume=None):
         _set_status(invoice_id, got=got, g2_orders=list(g2_orders))
         return True
 
+    def take_pup(idx, value, item):
+        """Код из PacketUP. -> ("ok", None) | ("fail", причина — можно к следующему поставщику) | ("stop", None)."""
+        nonlocal codes, got
+        got_codes, order_no, err, definitive = _pup_buy_code(invoice_id, idx, value, item)
+        if got_codes:
+            if item:
+                actual[idx] = item
+            codes += got_codes
+            pup_orders.append(str(order_no))
+            got += [{"value": value if len(got_codes) == 1 else None, "code": c, "pup_order": str(order_no)}
+                    for c in got_codes]
+            _set_status(invoice_id, got=got, pup_orders=list(pup_orders))
+            return "ok", None
+        if not definitive:
+            _set_status(invoice_id, status="manual", error=f"PacketUP: {err}"[:300])
+            got_line = f"\nУже получены коды: {', '.join(codes)}" if codes else ""
+            _notify(f"❗ Заказ {invoice_id}: {title} {total} — код {value}: {err}. К другому поставщику не иду, "
+                    f"чтобы не купить дважды — проверьте заказ в кабинете PacketUP и доделайте вручную.{got_line}")
+            return "stop", None
+        return "fail", err
+
+    def ep_instead(value, item):
+        """Код EpinBy на замену коду PacketUP, если цена укладывается в пределы. -> товар или None."""
+        alt = (ep_by.get(value) or [None])[0]
+        if not alt:
+            return None
+        new_cost = cost - float((item or {}).get("price") or 0) + float(alt.get("price") or 0)
+        return alt if cost_ok(new_cost) else None
+
     def g2_instead(value, item):
         """Товар G2Bulk на замену коду EpinBy, если цена укладывается в пределы. -> товар или None."""
         alt = (g2_by.get(value) or [None])[0]
@@ -3058,6 +3217,31 @@ def _deliver_voucher_main(invoice_id, product, info, resume=None):
         return alt if cost_ok(new_cost) else None
 
     for idx, (value, item) in enumerate(zip(buy, picks)):
+        # основной поставщик PacketUP (или покупка там уже начиналась до перезапуска)
+        if str(idx) in pup_started or (item.get("_src") == "pup" and str(idx) not in ep_started
+                                       and str(idx) not in g2_started):
+            res, why = take_pup(idx, value, item if item.get("_src") == "pup" else None)
+            if res == "ok":
+                continue
+            if res == "stop":
+                return
+            alt = ep_instead(value, item) if str(idx) not in g2_started else None
+            if alt:
+                _notify(f"↪️ Заказ {invoice_id}: {title} — {why}. Беру код {value} в EpinBy "
+                        f"(«{alt.get('name')}», ${float(alt.get('price') or 0):.2f}).")
+                actual[idx] = alt
+                item = alt
+            else:
+                alt = g2_instead(value, item)
+                if alt:
+                    if not take_g2(idx, value, alt, why):
+                        return
+                    continue
+                _set_status(invoice_id, status="manual", error=str(why)[:300])
+                got_line = f"\nУже получены коды: {', '.join(codes)}" if codes else ""
+                _notify(f"❗ Заказ {invoice_id}: {title} {total} — код {value} не получен: {why}; у EpinBy и G2Bulk "
+                        f"такого кода нет (или дороже допустимого).{got_line}\nДоделайте вручную.")
+                return
         if str(idx) in g2_started or (item.get("_src") == "g2" and str(idx) not in ep_started):
             if not take_g2(idx, value, (g2_by.get(value) or [None])[0] if str(idx) in g2_started else item):
                 return
@@ -3164,16 +3348,18 @@ def _deliver_voucher_main(invoice_id, product, info, resume=None):
         src_line = (f"\nИз запаса: {items}"
                     + (f" (куплены для заказа {', '.join(srcs)})" if srcs else ""))
     ep_line = f"\nEpinBy: {describe([], picks, cost)}, заказ #{', #'.join(done_orders)}" if done_orders else ""
-    if g2_orders:
+    if g2_orders or pup_orders:
         cost = sum(float(it.get("price") or 0) for it in actual)
-        ep_line = (f"\nКупил: {describe([], actual, cost)}" + (f"\nEpinBy: заказ #{', #'.join(done_orders)}"
-                   if done_orders else "") + f"\nG2Bulk (запасной): заказ #{', #'.join(g2_orders)}")
+        ep_line = (f"\nКупил: {describe([], actual, cost)}"
+                   + (f"\nPacketUP HUB: заказ {', '.join(pup_orders)}" if pup_orders else "")
+                   + (f"\nEpinBy: заказ #{', #'.join(done_orders)}" if done_orders else "")
+                   + (f"\nG2Bulk (запасной): заказ #{', #'.join(g2_orders)}" if g2_orders else ""))
     if serials:
         ep_line += f"\nСерийный номер карты (покупателю не отправлялся): {', '.join(serials)}"
     _notify(f"✅ Заказ {invoice_id} выдан автоматически: {title} {total} — код отправлен покупателю в чат "
             f"({', '.join(_mask(c) for c in codes)}).{src_line}{ep_line}"
             f"{margin_text(held, cost)}" + (_balance_line() if done_orders else "")
-            + (_g2_balance_line() if g2_orders else ""))
+            + (_g2_balance_line() if g2_orders else "") + (_pup_balance_line() if pup_orders else ""))
 
 
 # ---------------------------------------------------------------- ключи PacketUP HUB: Fortnite Crew и т.п.
@@ -3641,8 +3827,22 @@ def _voucher_startup_report():
         try:
             by_value = _voucher_catalog(product)
             have = ", ".join(f"{v} (${float(its[0].get('price') or 0):.2f})" for v, its in sorted(by_value.items()))
+            pup_line = None
+            if product.get("pup_codes"):
+                pup_by, pup_err = _pup_voucher_catalog_safe(product)
+                pup_have = ", ".join(f"{v} (${float(its[0].get('price') or 0):.2f})" for v, its in sorted(pup_by.items()))
+                pup_line = ("   📦 основной PacketUP HUB: "
+                            + (f"каталог не получен ({pup_err})" if pup_err else
+                               "не подключён (нет ключа)" if not packetup.configured() else
+                               pup_have or "подходящих кодов нет"))
+                merged = dict(pup_by)
+                for v, its in by_value.items():
+                    merged.setdefault(v, its)
+                by_value = merged
             lines.append(f"🎟 {product.get('title', key)}{' (карточка ' + key + ')' if key.isdigit() else ''}: "
                          f"{mode}; коды в EpinBy: {have or 'нет в наличии'}")
+            if pup_line:
+                lines.append(pup_line)
             if product.get("g2_codes"):
                 g2_by, g2_err = _g2_voucher_catalog_safe(product)
                 if g2_err:
@@ -3730,7 +3930,8 @@ def _resolve_unit(product, card_id):
     blob = " ".join(_strip_price_mod(t) for t in texts)
     pick = next((o for o in opts if blob and re.search(o["detect"], blob, re.I)), opts[0])
     out = dict(product)
-    out.update(amount_regex=pick["regex"], voucher_regex=pick["regex"], unit=pick["unit"], _unit_name=pick["unit"])
+    out.update(amount_regex=pick["regex"], voucher_regex=pick["regex"], unit=pick["unit"], _unit_name=pick["unit"],
+               _unit_detect=pick["detect"])
     return out
 
 
@@ -3788,7 +3989,8 @@ def voucher_card_check(card_id, product, by_value=None):
             if plan:
                 cost = sum(float(by_value[x][0].get("price") or 0) for x in plan)
                 parts = f" ({' + '.join(map(str, plan))})" if len(plan) > 1 else ""
-                g2 = " G2Bulk" if any(by_value[x][0].get("_src") == "g2" for x in plan) else ""
+                srcs = {by_value[x][0].get("_src") for x in plan}
+                g2 = (" G2Bulk" if "g2" in srcs else "") + (" EpinBy" if product.get("pup_codes") and None in srcs else "")
                 rows.append(f"✅ {n}{parts} ${cost:.2f}{g2}")
             else:
                 rows.append(f"❌ {n} — нет в EpinBy" + (" и G2Bulk" if product.get("g2_codes") else ""))

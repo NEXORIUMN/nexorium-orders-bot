@@ -1803,12 +1803,34 @@ def parse_id_server(id_text, server_text):
     return pid, sid
 
 
+_SINGLE_QTY_RE = re.compile(r"(?:[xх×]\s*(10|[2-9])\b|\b(10|[2-9])\s*(?:шт|недел|weeks?)|\b(10|[2-9])\s*[xх×](?![\w]))", re.I)
+
+
+def _single_qty(product, item_text):
+    """Сколько штук (только для товаров с qty_multiplier — например, недельный пропуск «x3», «3 недели»)."""
+    if not product.get("qty_multiplier"):
+        return 1
+    m = _SINGLE_QTY_RE.search(_PRICE_TAIL.sub("", str(item_text or "")))
+    return int(next(g for g in m.groups() if g)) if m else 1
+
+
 def _single_pick(product, item_text):
-    """Вариант из поля «желаемый товар» («💎 500+65 X2 ...»): если там другой пакет, чем у карточки,
-    берём карточку-настройку с этим пакетом. -> (ключ настройки или None, товар-настройка или None, ошибка)"""
-    m = re.search(r"(\d+)\s*\+\s*(\d+)", _PRICE_TAIL.sub("", str(item_text or "")))
-    if not m:
+    """Вариант из поля «желаемый товар»: «💎 500+65 X2 ...» — настройка с этим пакетом; пропуск
+    («Недельный алмазный пропуск», «Сумеречный пропуск») — настройка, у которой item_match подходит под текст.
+    Не узнали вариант — ошибка (ручная выдача), а не пакет карточки по умолчанию.
+    -> (ключ настройки или None, товар-настройка или None, ошибка)"""
+    text = _PRICE_TAIL.sub("", str(item_text or "")).strip()
+    if not text:
         return None, product, None
+    # сначала пропуски по словам (в их названии тоже бывают цифры через «+»), потом пакеты «N+M»
+    for k, v in _config.get("ggsel_products", {}).items():
+        if not k.startswith("_") and v.get("kind") == "epinby_single" and v.get("item_match") \
+                and v.get("category_match") == product.get("category_match") \
+                and re.search(v["item_match"], text, re.I):
+            return (None, product, None) if v is product else (k, v, None)
+    m = re.search(r"(\d+)\s*\+\s*(\d+)", text)
+    if not m:
+        return None, None, f"выбран товар «{text[:80]}» — бот его не узнал, для него нет настройки"
     pack = f"{m.group(1)}+{m.group(2)}"
     if str(product.get("pack") or "") == pack:
         return None, product, None
@@ -1836,6 +1858,7 @@ def _deliver_single(invoice_id, product, info, resume=None):
         if key:
             product = picked
             _set_status(invoice_id, single_key=key)
+        _set_status(invoice_id, single_qty=_single_qty(product, item_text))
     title = product.get("title", "")
     dry = _mix_dry(product)
     need_server = bool(product.get("server_option"))
@@ -1872,7 +1895,11 @@ def _deliver_single(invoice_id, product, info, resume=None):
         return
     ids = [int(it["id"]) for it in items]
     ep_name = items[0].get("name")
-    price = float(items[0].get("price") or 0)
+    qty = max(1, int((_get_record(invoice_id) or {}).get("single_qty") or 1))
+    unit_price = float(items[0].get("price") or 0)
+    price = unit_price * qty
+    if qty > 1:
+        ep_name = f"{ep_name} ×{qty}"
 
     # проверка игрока (с сервером)
     if not resume:
@@ -1914,16 +1941,22 @@ def _deliver_single(invoice_id, product, info, resume=None):
         return
 
     _set_status(invoice_id, status="in_progress")
-    ok, pid, err, definitive = _buy_ids_ex(invoice_id, 0, title, ids, player_id, server_id)
-    if ok:
+    done = 0
+    for idx in range(qty):   # каждая штука — свой заказ EpinBy со своим ключом (без дублей после перезапуска)
+        ok, pid, err, definitive = _buy_ids_ex(invoice_id, idx, title, ids, player_id, server_id)
+        if not ok:
+            break
+        done += 1
+    if done == qty:
         _set_status(invoice_id, status="done")
         _send_chat(invoice_id, MSG_DONE)
-        _notify(f"✅ Заказ {invoice_id} выдан автоматически: {title} → {who}.\nEpinBy: «{ep_name}» "
-                f"(товар {pid}, ≈ ${price:.2f})." + _balance_line())
+        _notify(f"✅ Заказ {invoice_id} выдан автоматически: {title}{f' ×{qty}' if qty > 1 else ''} → {who}.\n"
+                f"EpinBy: «{ep_name}» (товар {pid}, ≈ ${price:.2f})." + _balance_line())
         return
     _set_status(invoice_id, status="manual", error=err)
     _send_error_chat(invoice_id, MSG_MANUAL)
-    _notify(f"❗ Заказ {invoice_id}: {title} → {who} не выдано.\nПричина: {_ep_human(err, definitive)}\n"
+    part = f"\n✅ Выдано {done} из {qty}, ❌ осталось выдать {qty - done}." if qty > 1 else ""
+    _notify(f"❗ Заказ {invoice_id}: {title} → {who} не выдано.{part}\nПричина: {_ep_human(err, definitive)}\n"
             f"Доделайте вручную." + _balance_line())
 
 
@@ -4027,6 +4060,29 @@ def _single_startup_report():
             lines.append(f"{mode} {v.get('title', k)} → «{it.get('name')}» [{it.get('category')}], ${float(it.get('price') or 0):.2f}{extra}")
         else:
             lines.append(f"⚠️ {v.get('title', k)}: {err} — заказы пойдут на ручную выдачу")
+    seen = set()
+    for k, v in prods:
+        if not (k.isdigit() and v.get("item_option")):
+            continue
+        data = _card_data(k)
+        for opt in (data or {}).get("options") or []:
+            if not _option_name_match(str(opt.get("label") or opt.get("name") or ""), v["item_option"]):
+                continue
+            texts = tuple(str(x.get("text") or x.get("value") or "") for x in opt.get("variants") or []
+                          if str(x.get("visible", 1)) != "0")
+            if not texts or texts in seen:
+                continue
+            seen.add(texts)
+            rows = []
+            for t in texts:
+                key, picked, err = _single_pick(v, t)
+                if err:
+                    rows.append(f"❌ {_strip_price_mod(t)} — нет настройки, ручная выдача")
+                else:
+                    q = _single_qty(picked, t)
+                    rows.append(f"✅ {_strip_price_mod(t)} → {picked.get('title')}{f' ×{q}' if q > 1 else ''}")
+            lines.append(f"Варианты «{opt.get('label') or opt.get('name')}» (карточка {k} и такие же):\n   "
+                         + "\n   ".join(rows))
     return "Карточки EpinBy (один товар):\n" + "\n".join(lines)
 
 

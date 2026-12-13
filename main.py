@@ -225,6 +225,24 @@ def read_chat(invoice_id, count=None):
     return None
 
 
+def list_chats(pagesize=50):
+    """Последние чаты GGSel (сначала свежие): [{id_i, product, last_message, cnt_msg, cnt_new}] или None.
+    GET /debates/v2/chats из документации Seller API v1."""
+    try:
+        r = requests.get(f"{API_BASE}/debates/v2/chats",
+                         params={"token": get_token(), "pagesize": pagesize, "page": 1},
+                         headers={"Accept": "application/json"}, timeout=20)
+        if not r.ok:
+            print(f"Список чатов GGSel: код {r.status_code}: {hide(r.text[:200])}")
+            return None
+        data = r.json()
+        items = data.get("items") if isinstance(data, dict) else data
+        return items if isinstance(items, list) else None
+    except Exception as e:
+        print("Список чатов GGSel не получен:", hide(e)[:200])
+        return None
+
+
 def sale_product_id(sale):
     product = sale.get("product") or {}
     return str(product.get("id") or sale.get("product_id") or sale.get("id_goods") or "")
@@ -400,7 +418,7 @@ def main():
     autodelivery.setup(notify=notify, send_chat=send_chat, hide=hide, product_data=get_product_data,
                        read_chat=read_chat, read_chat_error=read_chat_error)
     try:
-        review_promo.setup(notify=notify, send_chat=send_chat, read_chat=read_chat,
+        review_promo.setup(notify=notify, send_chat=send_chat, read_chat=read_chat, list_chats=list_chats,
                            config=(autodelivery._config or {}).get("review_promo"))
     except Exception as e:
         print("Промокоды за отзывы: не запустились", hide(e)[:200])

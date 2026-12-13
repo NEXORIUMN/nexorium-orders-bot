@@ -366,15 +366,41 @@ def _is_seller(msg):
     return str(msg.get("seller")).lower() in ("1", "true", "yes")
 
 
+# промокод в сообщении продавца: 8–12 заглавных латинских букв и цифр, есть и буква, и цифра (182E5F39C7).
+# Коды PSN/Steam (с дефисами) и App Store (16 знаков) под это не подходят.
+_CODE_RE = re.compile(r"(?<![A-Za-z0-9-])(?=[A-Z0-9]*\d)(?=[A-Z0-9]*[A-Z])[A-Z0-9]{8,12}(?![A-Za-z0-9-])")
+
+
+def _answers_request(text):
+    """Сообщение продавца закрывает просьбу: в нём промокод или речь про отзыв/промокод (ответил человек или бот).
+    «Минуту», «сейчас проверю» и т. п. не закрывают — бот всё равно ответит."""
+    text = str(text or "")
+    return bool(_CODE_RE.search(text)) or "отзыв" in text.lower() or "промо" in text.lower()
+
+
 def _unanswered_request(msgs):
-    """Первая просьба о промокоде после последнего сообщения продавца (на неё ещё не ответили) или None."""
+    """Первая просьба о промокоде, на которую продавец (или бот) ещё не ответил по существу, или None."""
     req = None
     for m in sorted(msgs or [], key=_msg_id):
         if _is_seller(m):
-            req = None                      # продавец или бот уже ответил
+            if _answers_request(m.get("message")):
+                req = None                  # уже ответили: дали код или попросили отзыв
         elif _is_buyer(m) and wants_promo(m.get("message")) and req is None:
             req = m
     return req
+
+
+def _manual_code(msgs):
+    """Промокод, который продавец сам прислал в чат после просьбы покупателя (выдан вручную), или None."""
+    asked = False
+    for m in sorted(msgs or [], key=_msg_id):
+        if _is_buyer(m) and wants_promo(m.get("message")):
+            asked = True
+        elif asked and _is_seller(m):
+            found = _CODE_RE.search(str(m.get("message") or ""))
+            if found:
+                return found.group(0)
+    return None
 
 
 def watch_chats():
@@ -430,9 +456,10 @@ def _answer_request(num, req):
         return                               # уже выдаём или на эту просьбу уже отвечали
     why = f"просьба в чате «{_short(req.get('message'), 40)}»"
     result, follow = None, False
-    if prev.get("code"):
-        _hooks["send_chat"](num, MSG_PROMO.format(code=prev["code"], discount=_cfg["discount_percent"]))
-        result = f"промокод {prev['code']} уже был — отправил его ещё раз"
+    if prev.get("code") or prev.get("manual_code"):
+        code = prev.get("code") or prev["manual_code"]
+        _hooks["send_chat"](num, MSG_PROMO.format(code=code, discount=_cfg["discount_percent"]))
+        result = f"промокод {code} уже был — отправил его ещё раз"
     else:
         detail = cab.order_detail(num)
         score = int(detail.get("review_score") or 0)
@@ -560,6 +587,20 @@ def _handle(num, force=False, why=None):
         pend = state["pending"].get(num)
     if prev.get("code"):
         return f"Заказ {num}: промокод уже выдан — {prev['code']}."
+    if not pend and not force and _hooks.get("read_chat"):
+        # продавец мог уже ответить на «ХОЧУ ПРОМО» своим промокодом — второй не нужен
+        manual = _manual_code(_hooks["read_chat"](num))
+        if manual:
+            now = time.time()
+            with _lock:
+                state = _load()
+                state.get("wait", {}).pop(num, None)
+                if (state.get("asked") or {}).get(num):
+                    state["asked"][num]["wait_review"] = False
+                state["done"][num] = {"skip": "выдан вручную", "manual_code": manual, "ts": now}
+                _save(state)
+            print(f"Промокоды: заказ {num} — продавец уже выдал промокод вручную ({manual}), второй не отправляю.")
+            return f"Заказ {num}: промокод уже выдан вручную ({manual}) — второй не отправляю."
     text = None
     if not pend:
         detail = cab.order_detail(num)

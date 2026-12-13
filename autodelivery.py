@@ -25,6 +25,8 @@
                       Elite Pass по названию) в тестовом режиме. "0": боевой режим.
     BUYER_ERROR_MESSAGES - "on": при ошибках писать покупателю в чат GGSel.
                       По умолчанию выключено: при ошибке пишется только в группу.
+    USD_RUB_RATE    - свой курс доллара для строки «💰 Чистая прибыль» в отчёте о выдаче
+                      (по какому покупаете USDT). Не задан — курс ЦБ, при его недоступности — курс EpinBy.
 
 Второй поставщик — G2Bulk (см. g2bulk.py). Товары с "kind": "g2bulk" в products.json.
     G2BULK_API_KEY  - X-API-Key из кабинета g2bulk.com
@@ -159,6 +161,153 @@ def _set_status(invoice_id, **fields):
 def _get_record(invoice_id):
     with _lock:
         return _load_state().get(invoice_id)
+
+
+# ---------------------------------------------------------------- чистая прибыль
+#
+# В отчёт о каждой автоматической выдаче добавляется строка «💰 Чистая прибыль»:
+#   выплата GGSel за заказ (уже без комиссии GGSel) − закупка у поставщиков, в рублях.
+# Выплата запоминается при старте заказа (start), закупка — в момент каждой покупки (_cost_add):
+# так прибыль верна и после перезапуска бота, и при досылке кода/ключа без новой покупки.
+#
+#   USD_RUB_RATE — свой курс доллара (по какому покупаете USDT для поставщиков), например 95.5.
+#                  Не задан — курс ЦБ (обновляется раз в 3 ч), если ЦБ недоступен — курс EpinBy.
+
+USD_RUB_RATE = os.getenv("USD_RUB_RATE", "").strip().replace(",", ".")
+RATES_TTL = 3 * 3600
+_rates_cache = {"ts": 0, "rub": None, "src": ""}
+_CUR_ALIAS = {"RUR": "RUB", "WMR": "RUB", "WMZ": "USD", "WME": "EUR", "WMK": "KZT", "WMU": "UAH", "USDT": "USD"}
+
+
+def _cur(code):
+    code = str(code or "").upper().strip()
+    return _CUR_ALIAS.get(code, code) or "RUB"
+
+
+def _rub_rates():
+    """Рублей за единицу валюты: ({"USD": 92.1, "KZT": 0.18, "RUB": 1.0, …}, источник)."""
+    now = time.time()
+    if _rates_cache["rub"] and now - _rates_cache["ts"] < RATES_TTL:
+        return _rates_cache["rub"], _rates_cache["src"]
+    rub, src = None, ""
+    try:
+        r = requests.get("https://www.cbr-xml-daily.ru/daily_json.js", timeout=15)
+        valute = (r.json() or {}).get("Valute") or {}
+        rub = {k: float(v["Value"]) / float(v.get("Nominal") or 1) for k, v in valute.items() if v.get("Value")}
+        src = "ЦБ"
+    except Exception as e:
+        print("Курс ЦБ не получен:", _hide(e)[:120])
+    if not (rub and rub.get("USD")) and EPINBY_KEY:
+        try:
+            per_usd = _steam_rates()          # единиц валюты за $1
+            if per_usd.get("RUB"):
+                rub = {c: per_usd["RUB"] / v for c, v in per_usd.items() if v}
+                src = "EpinBy"
+        except Exception as e:
+            print("Курс EpinBy не получен:", _hide(e)[:120])
+    if rub and rub.get("USD"):
+        rub["RUB"] = 1.0
+        _rates_cache.update(ts=now, rub=rub, src=src)
+        return rub, src
+    if _rates_cache["rub"]:                   # вчерашний курс лучше, чем никакого
+        return _rates_cache["rub"], _rates_cache["src"]
+    return {"RUB": 1.0}, ""
+
+
+def _usd_rub():
+    """-> (рублей за $1, откуда курс) или (None, "")."""
+    try:
+        if USD_RUB_RATE and float(USD_RUB_RATE) > 0:
+            return float(USD_RUB_RATE), "свой"
+    except ValueError:
+        pass
+    rub, src = _rub_rates()
+    return rub.get("USD"), src
+
+
+def _payout_from(info):
+    """Выплата продавцу из подробностей заказа GGSel -> поля для журнала (или {})."""
+    for key, kind in (("profit", "выплата"), ("amount", "оплата")):
+        try:
+            value = float(str((info or {}).get(key)).replace(",", "."))
+        except (TypeError, ValueError):
+            continue
+        if value > 0:
+            return {"payout": value, "payout_cur": _cur((info or {}).get("currency_type")), "payout_kind": kind}
+    return {}
+
+
+def _cost_add(invoice_id, key, usd, src=""):
+    """Закупка по части заказа, в $. Тот же key перезаписывается — повтор после перезапуска не задвоит сумму.
+    usd=None — покупка была, но цену узнать не удалось (тогда прибыль не считается, а не врёт)."""
+    try:
+        usd = round(float(usd), 4)
+    except (TypeError, ValueError):
+        usd = None
+    try:
+        with _lock:
+            state = _load_state()
+            rec = state.get(str(invoice_id), {"ts": time.time()})
+            costs = dict(rec.get("costs") or {})
+            costs[str(key)] = {"usd": usd, "src": src}
+            rec["costs"] = costs
+            state[str(invoice_id)] = rec
+            _save_state(state)
+    except Exception as e:
+        print(f"Заказ {invoice_id}: закупка не записана:", _hide(e)[:150])
+
+
+def _rub(value):
+    """1234.5 -> «1 235 ₽», 7.44 -> «7.4 ₽»."""
+    value = float(value)
+    text = f"{value:,.1f}" if abs(value) < 10 else f"{value:,.0f}"
+    return text.replace(",", " ") + " ₽"
+
+
+def _profit_line(invoice_id, note=""):
+    """Строка «💰 Чистая прибыль …» для отчёта об успешной выдаче. Никогда не падает."""
+    try:
+        return _profit_text(str(invoice_id), note)
+    except Exception as e:
+        print(f"Заказ {invoice_id}: прибыль не посчитана:", _hide(e)[:150])
+        return ""
+
+
+def _profit_text(invoice_id, note=""):
+    rec = _get_record(invoice_id) or {}
+    costs = list((rec.get("costs") or {}).values())
+    if not costs:
+        return "\n💰 Прибыль: не посчитал — нет цены закупки"
+    if any(c.get("usd") is None for c in costs):
+        return "\n💰 Прибыль: не посчитал — не узнал цену одной из покупок у поставщика"
+    cost_usd = sum(float(c["usd"]) for c in costs)
+    rate, src = _usd_rub()
+    if not rate:
+        return f"\n💰 Прибыль: не посчитал — нет курса доллара (закупка ${cost_usd:.2f})"
+    cost_rub = cost_usd * rate
+    payout, cur, kind = rec.get("payout"), _cur(rec.get("payout_cur") or "RUB"), rec.get("payout_kind") or "выплата"
+    if payout is None and rec.get("paid_usd"):      # заказ начат до этой версии бота
+        payout, cur, kind = float(rec["paid_usd"]), "USD", rec.get("paid_kind") or "выплата"
+    if payout is None:
+        return f"\n💰 Прибыль: не посчитал — не знаю выплату GGSel (закупка ${cost_usd:.2f} ≈ {_rub(cost_rub)})"
+    payout = float(payout)
+    if cur == "RUB":
+        payout_rub = payout
+    elif cur == "USD":
+        payout_rub = payout * rate
+    else:
+        per = _rub_rates()[0].get(cur)
+        if not per:
+            return f"\n💰 Прибыль: не посчитал — нет курса {cur} (закупка ${cost_usd:.2f} ≈ {_rub(cost_rub)})"
+        payout_rub = payout * per
+    profit = payout_rub - cost_rub
+    share = f" ({profit / payout_rub * 100:+.0f}%)".replace("-", "−") if payout_rub > 0 else ""
+    head = "💰 Чистая прибыль: +" if profit >= 0 else "🔻 Чистый убыток: −"
+    fee = "" if kind == "выплата" else " (комиссия GGSel не вычтена)"
+    payout_text = _rub(payout_rub) if cur == "RUB" else f"{payout:g} {cur} ≈ {_rub(payout_rub)}"
+    return (f"\n{head}{_rub(abs(profit))}{share}{fee}\n"
+            f"{kind.capitalize()} {payout_text} − закупка ${cost_usd:.2f} ≈ {_rub(cost_rub)} "
+            f"(курс {rate:.2f}{' ' + src if src else ''}){note}")
 
 
 # ---------------------------------------------------------------- настройка
@@ -458,7 +607,7 @@ def start(sale, info, invoice_id, product_id):
         return False
     if _get_record(invoice_id):
         return True  # уже обрабатывали
-    _set_status(invoice_id, status="new", product_id=str(product_id), config_key=key)
+    _set_status(invoice_id, status="new", product_id=str(product_id), config_key=key, **_payout_from(info))
     info = dict(info or {})
     info["_product_name"] = sale_name
     t = threading.Thread(target=_deliver_safe, args=(invoice_id, product, info), daemon=True)
@@ -593,7 +742,7 @@ def _deliver(invoice_id, product, info, resume=None):
     _send_chat(invoice_id, MSG_DONE)
     g2_note = f"\n🔁 Через G2Bulk: {' + '.join(map(str, via_g2))} UC" if via_g2 else ""
     _notify(f"✅ Заказ {invoice_id} выдан автоматически: {amount} UC ({plan_text}) → {who}."
-            + g2_note + _balance_line() + (_g2_balance_line() if via_g2 else ""))
+            + g2_note + _profit_line(invoice_id) + _balance_line() + (_g2_balance_line() if via_g2 else ""))
 
 
 def _uc_parts(invoice_id):
@@ -1098,6 +1247,7 @@ def _buy_ids_ex(invoice_id, idx, label, ids, player_id, server_id=None):
             f"(до {POLL_TIMEOUT / 3600:g} ч). Вручную не выдавайте, чтобы не было дубля."))
         if status in EP_DONE:
             print(f"Заказ {invoice_id}: {size} выдано (товар {pid}, EpinBy #{order.get('order_id')})")
+            _cost_add(invoice_id, f"ep:{idx}", _ep_price(pid, order), "EpinBy")
             return True, pid, None, False
         last_err = f"{size} (товар {pid}, EpinBy #{order.get('order_id')}): статус {status}"
         if status not in EP_FAILED:
@@ -1373,10 +1523,11 @@ def _deliver_stars_fragment(invoice_id, username, amount, force=False):
 
     if status == "done":
         _set_status(invoice_id, status="done", fragment_stage="done")
+        _cost_add(invoice_id, "stars", r.get("usd"), "Fragment")
         _send_chat(invoice_id, MSG_DONE)
         note = "\n(Fragment подтвердил через историю покупок)" if r.get("via_history") else ""
         _notify(f"✅ Заказ {invoice_id} выдан через Fragment: {amount} ⭐ → {username} ({cost})."
-                + note + fragment_stars.balance_line())
+                + note + _profit_line(invoice_id) + fragment_stars.balance_line())
         return True
 
     if status == "bad_username":
@@ -1461,9 +1612,10 @@ def _deliver_stars_epinby(invoice_id, username, amount):
         status = _wait_stars(order.get("order_id"), order.get("status"))
         if status == "COMPLETED":
             _set_status(invoice_id, status="done")
+            _cost_add(invoice_id, "stars", price, "EpinBy")
             _send_chat(invoice_id, MSG_DONE)
             _notify(f"✅ Заказ {invoice_id} выдан автоматически: {amount} ⭐ → {username} (${price})."
-                    + _balance_line())
+                    + _profit_line(invoice_id) + _balance_line())
             return
         err = f"EpinBy #{order.get('order_id')}: статус {status}"
 
@@ -1709,9 +1861,10 @@ def _deliver_steam(invoice_id, product, info, resume=None):
             f"Жду дальше, вручную не выдавайте."))
         if status == "COMPLETED":
             _set_status(invoice_id, status="done")
+            _cost_add(invoice_id, "steam", price, "EpinBy")
             _send_chat(invoice_id, MSG_DONE)
             _notify(f"✅ Заказ {invoice_id} выдан автоматически: {what} (${price:.2f}, EpinBy #{oid})."
-                    + _balance_line())
+                    + _profit_line(invoice_id) + _balance_line())
             return
         err = f"EpinBy #{oid}: статус {status}"
         if status == "TIMEOUT":
@@ -1951,7 +2104,7 @@ def _deliver_single(invoice_id, product, info, resume=None):
         _set_status(invoice_id, status="done")
         _send_chat(invoice_id, MSG_DONE)
         _notify(f"✅ Заказ {invoice_id} выдан автоматически: {title}{f' ×{qty}' if qty > 1 else ''} → {who}.\n"
-                f"EpinBy: «{ep_name}» (товар {pid}, ≈ ${price:.2f})." + _balance_line())
+                f"EpinBy: «{ep_name}» (товар {pid}, ≈ ${price:.2f})." + _profit_line(invoice_id) + _balance_line())
         return
     _set_status(invoice_id, status="manual", error=err)
     _send_error_chat(invoice_id, MSG_MANUAL)
@@ -2151,7 +2304,7 @@ def _voucher_resend(invoice_id, rec):
     _set_status(invoice_id, status="done", error=None)
     where = f"EpinBy #{', #'.join(ids)}" if ids else "запас"
     _notify(f"✅ Заказ {invoice_id}: код дослан покупателю ({', '.join(_mask(c) for c in codes)}), "
-            f"{where}, без новой покупки.")
+            f"{where}, без новой покупки." + _profit_line(invoice_id))
     return f"✅ Заказ {invoice_id}: код найден и отправлен покупателю (без новой покупки)."
 
 
@@ -2961,7 +3114,7 @@ def _stock_pull_back(invoice_id, rec):
         return f"Заказ {invoice_id}: в чат не отправилось ({_hide(e)[:120]}) — коды остались в запасе."
     _set_status(invoice_id, status="done", error=None)
     _notify(f"✅ Заказ {invoice_id}: коды забраны из запаса и отправлены покупателю "
-            f"({', '.join(_mask(c) for c in codes)}).")
+            f"({', '.join(_mask(c) for c in codes)})." + _profit_line(invoice_id))
     return f"✅ Заказ {invoice_id}: коды забраны из запаса и отправлены покупателю."
 
 
@@ -3199,6 +3352,8 @@ def _deliver_voucher_main(invoice_id, product, info, resume=None):
             _notify(f"↪️ Заказ {invoice_id}: {title} — {why}. Беру код {value} в G2Bulk"
                     + (f" («{item.get('name')}», ${float(item.get('price') or 0):.2f})." if item else "."))
         got_codes, g2_oid, err = _g2_buy_code(invoice_id, idx, value, item)
+        if got_codes:
+            _cost_add(invoice_id, f"code:{idx}", item.get("price") if item else None, "G2Bulk")
         if not got_codes:
             _set_status(invoice_id, status="manual", error=f"G2Bulk: {err}"[:300])
             got_line = f"\nУже получены коды: {', '.join(codes)}" if codes else ""
@@ -3219,6 +3374,7 @@ def _deliver_voucher_main(invoice_id, product, info, resume=None):
         if got_codes:
             if item:
                 actual[idx] = item
+            _cost_add(invoice_id, f"code:{idx}", item.get("price") if item else None, "PacketUP")
             codes += got_codes
             pup_orders.append(str(order_no))
             got += [{"value": value if len(got_codes) == 1 else None, "code": c, "pup_order": str(order_no)}
@@ -3348,6 +3504,12 @@ def _deliver_voucher_main(invoice_id, product, info, resume=None):
             _notify(f"❗ Заказ {invoice_id}: {title} {total} — EpinBy #{order_id} (код {value}): статус {status}."
                     f"{got_line}\nПроверьте в EpinBy и доделайте вручную." + _balance_line())
             return
+        # заказ выполнен — деньги списаны, даже если код ниже не распознается (тогда его дошлют по /code)
+        try:
+            same = pid == int(item.get("id") or 0)
+        except (TypeError, ValueError):
+            same = False
+        _cost_add(invoice_id, f"code:{idx}", item.get("price") if same else _ep_price(pid), "EpinBy")
         got_codes = _voucher_codes(last["data"])
         if not got_codes:
             _set_status(invoice_id, status="manual", error=f"EpinBy #{order_id}: код не пришёл в API",
@@ -3365,6 +3527,19 @@ def _deliver_voucher_main(invoice_id, product, info, resume=None):
         got += [{"value": value if len(got_codes) == 1 else None, "code": c, "ep_order": str(order_id)}
                 for c in got_codes]
         _set_status(invoice_id, ep_orders=list(done_orders), got=got)
+
+    # коды из запаса оплачены раньше (для другого заказа) — в прибыль этого заказа идут по текущей цене
+    stock_note = ""
+    if held:
+        try:
+            held_vals = [int(e["value"]) for e in held]
+            held_usd = (sum(float(by_value[v][0].get("price") or 0) for v in held_vals)
+                        if all(v in by_value for v in held_vals) else None)
+        except (TypeError, ValueError, KeyError, IndexError):
+            held_usd = None
+        _cost_add(invoice_id, "stock", held_usd, "запас")
+        if held_usd is not None:
+            stock_note = f"\n(в закупке коды из запаса ≈ ${held_usd:.2f} по текущей цене)"
 
     try:
         _send_voucher(invoice_id, product, total, codes)
@@ -3391,7 +3566,7 @@ def _deliver_voucher_main(invoice_id, product, info, resume=None):
         ep_line += f"\nСерийный номер карты (покупателю не отправлялся): {', '.join(serials)}"
     _notify(f"✅ Заказ {invoice_id} выдан автоматически: {title} {total} — код отправлен покупателю в чат "
             f"({', '.join(_mask(c) for c in codes)}).{src_line}{ep_line}"
-            f"{margin_text(held, cost)}" + (_balance_line() if done_orders else "")
+            + _profit_line(invoice_id, stock_note) + (_balance_line() if done_orders else "")
             + (_g2_balance_line() if g2_orders else "") + (_pup_balance_line() if pup_orders else ""))
 
 
@@ -3522,7 +3697,7 @@ def _pup_send(invoice_id, product, codes, qty, label, order_no, margin, attempts
         bal_line = ""
     _notify(f"✅ Заказ {invoice_id} выдан автоматически: {title} — ключ с инструкцией отправлен покупателю "
             f"({', '.join(_mask(c) for c in codes)}).\nPacketUP HUB: {label}, заказ {order_no}"
-            f"{margin}{partial}{tries}{bal_line}")
+            f"{partial}{tries}{_profit_line(invoice_id)}{bal_line}")
 
 
 def _deliver_packetup(invoice_id, product, info, resume=None):
@@ -3686,6 +3861,11 @@ def _deliver_packetup(invoice_id, product, info, resume=None):
 
     # ключи записаны до отправки: если чат GGSel не примет сообщение, повтор дошлёт их же, а не купит новые
     _set_status(invoice_id, pup_codes=codes, pup_order_no=order_no, pup_codes_sent=False)
+    try:
+        unit_price = float(item.get("price"))
+    except (TypeError, ValueError):
+        unit_price = None
+    _cost_add(invoice_id, "pup", unit_price * len(codes) if unit_price is not None else None, "PacketUP")
     _pup_send(invoice_id, product, codes, qty, label, order_no, margin, attempt)
 
 CREW_CARD = "105391677"   # карточка с настройками набора Fortnite Crew (товар PacketUP, текст инструкции)
@@ -3769,7 +3949,7 @@ def crew_manual(invoice_id, info, qty=None, force=False):
                  or re.search(r"PacketUP \S+: (FAILED|PARTIAL|COMPLETED)", str(rec.get("error") or "")))
     _set_status(inv, status="new", product_id=str(info.get("item_id") or rec.get("product_id") or ""),
                 config_key=CREW_CARD, manual_crew=True, error=None, pup_stop=False, pup_oos_noticed=False,
-                pup_retry_until=None, pup_attempt=prev or None, pup_attempt_final=final)
+                pup_retry_until=None, pup_attempt=prev or None, pup_attempt_final=final, **_payout_from(info))
     threading.Thread(target=_deliver_safe, args=(inv, product, info), daemon=True).start()
     many = f"{qty} ключа" if 2 <= int(qty) <= 4 else (f"{qty} ключей" if int(qty) > 4 else "ключ")
     dry = " (🧪 тестовый режим — только покажу, что купил бы)" if _mix_dry(product) else ""
@@ -4380,7 +4560,7 @@ def _g2_execute(invoice_id, product, player_id, server_id, amount, plan):
     _set_status(invoice_id, status="done", done=done)
     _send_chat(invoice_id, MSG_DONE)
     _notify(f"✅ Заказ {invoice_id} выдан автоматически (G2Bulk): {amount} ({' + '.join(done)}) → {who}."
-            + _g2_balance_line())
+            + _profit_line(invoice_id) + _g2_balance_line())
 
 
 def _alts(entry):
@@ -4455,6 +4635,7 @@ def _g2_buy_one(invoice_id, slot, game, name, player_id, server_id):
     status = _g2_wait(order_id)
     if status == "COMPLETED":
         print(f"Заказ {invoice_id}: {name} выдано (G2Bulk #{order_id})")
+        _cost_add(invoice_id, f"g2:{slot}", _g2_price(game, name), "G2Bulk")
         return True, None, False
     if status == "TIMEOUT":
         return False, f"{name} (G2Bulk #{order_id}): долго выполняется, проверьте в G2Bulk", False
@@ -4464,6 +4645,17 @@ def _g2_buy_one(invoice_id, slot, game, name, player_id, server_id):
 def _g2_wait(order_id):
     status = _poll(lambda: g2bulk.get_order(order_id).get("status"), EP_DONE | EP_FAILED, f"G2Bulk #{order_id}")
     return "COMPLETED" if status in EP_DONE else "FAILED" if status in EP_FAILED else status
+
+
+def _g2_price(game, name):
+    """Цена пакета G2Bulk в $ по названию из каталога игры (для подсчёта прибыли). None — не нашёл."""
+    try:
+        for it in g2bulk.catalogue(game):
+            if str(it.get("name")) == str(name) and it.get("amount") is not None:
+                return float(it["amount"])
+    except Exception as e:
+        print(f"Цена G2Bulk «{name}» не получена:", _hide(e)[:120])
+    return None
 
 
 # ---------------------------------------------------------------- EpinBy: UC + наборы по названию
@@ -4555,6 +4747,44 @@ _ep_voucher_cache = {"ts": 0, "items": []}
 def _ep_vouchers(fresh=False):
     """Все ваучеры (товары-коды) EpinBy, с кэшем на 10 минут."""
     return _ep_cached(_ep_voucher_cache, "voucher", fresh)
+
+
+def _ep_price(pid, order=None):
+    """Цена товара EpinBy в $ (для подсчёта прибыли): из каталога, иначе из ответа по заказу. None — не нашёл."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        pid = None
+
+    def find(items):
+        for it in items or []:
+            try:
+                if int(it.get("id") or 0) == pid and it.get("price") is not None:
+                    return float(it["price"])
+            except (TypeError, ValueError):
+                continue
+        return None
+
+    if pid:
+        # сначала то, что уже в памяти (каталог читался минуты назад, при выборе товара)
+        price = find(_ep_catalogue["items"]) or find(_ep_voucher_cache["items"])
+        for load in (_ep_topups, _ep_vouchers):
+            if price is not None:
+                break
+            try:
+                price = find(load())
+            except Exception as e:
+                print(f"Цена товара EpinBy {pid} не получена:", _hide(e)[:120])
+        if price is not None:
+            return price
+    for key in ("price", "total_price", "total", "amount"):
+        try:
+            value = float((order or {}).get(key))
+        except (TypeError, ValueError):
+            continue
+        if value > 0:
+            return value
+    return None
 
 
 def epinby_search(query, limit=30):
@@ -4961,4 +5191,4 @@ def _deliver_mix(invoice_id, product, info, resume=None):
     _send_chat(invoice_id, MSG_DONE)
     via_g2 = any(d.endswith("(G2Bulk)") for d in done)
     _notify(f"✅ Заказ {invoice_id} выдан автоматически: {' + '.join(done) or plan_text} → {who}."
-            + _balance_line() + (_g2_balance_line() if via_g2 else ""))
+            + _profit_line(invoice_id) + _balance_line() + (_g2_balance_line() if via_g2 else ""))

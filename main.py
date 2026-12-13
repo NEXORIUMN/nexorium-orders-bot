@@ -15,6 +15,7 @@
     G2BULK_DRY_RUN   - 1 = товары G2Bulk в тесте (по умолчанию), 0 = боевой режим
     DRY_RUN          - 1 = тест без покупок (по умолчанию), 0 = боевой режим
     STATE_DIR        - папка Volume на Railway, чтобы состояние не терялось при перезапуске
+    USD_RUB_RATE     - необязательно: свой курс $ для строки «Чистая прибыль» (по умолчанию курс ЦБ)
 
 Telegram Stars напрямую через Fragment (см. fragment_stars.py):
     TON_SEED, TON_WALLET_ADDRESS, FRAGMENT_COOKIES, TONCENTER_API_KEY

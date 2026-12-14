@@ -4346,6 +4346,13 @@ def _g2_startup_report():
         lines.append(f"Баланс: ${g2bulk.balance():.2f}")
     except Exception as e:
         lines.append(f"⚠️ Ключ не принят или G2Bulk недоступен: {_hide(e)[:150]}")
+    groups = {}
+    for gid, p in items:
+        if p.get("group"):
+            groups.setdefault(p["group"], []).append((gid, p))
+    for name, cards in groups.items():
+        lines += _g2_group_report(name, cards)
+    items = [(gid, p) for gid, p in items if not p.get("group")]
     for gid, p in items:
         title = p.get("title", gid)
         try:
@@ -4387,12 +4394,88 @@ def _g2_startup_report():
     return "\n".join(lines)
 
 
+def _g2_group_report(name, cards):
+    """Отчёт о запуске по игре с несколькими карточками (group): пакеты, товары и поля каждой карточки."""
+    game = cards[0][1]["game"]
+    try:
+        names = set(_catalogue_index(game).values())
+        packs = _g2_packs(cards[0][1])
+    except Exception as e:
+        return [f"❗ {name}: каталог G2Bulk «{game}» не получен: {_hide(e)[:120]}"]
+    head = f"• {name} ({len(cards)} карточек): пакеты {', '.join(str(q) for q in sorted(packs)) or 'нет'}"
+    items = sorted({p["fixed_item"] for _g, p in cards if p.get("fixed_item")}
+                   | {n for _g, p in cards for n in (p.get("named_items") or {}).values()})
+    if items:
+        head += "; " + ", ".join(f"{i} {'✅' if i in names else '❌'}" for i in items)
+    out, prices = [head], {q: v[1] for q, v in packs.items()}
+    try:
+        if "serverid" in g2bulk.fields(game) and not any(p.get("server_option") for _g, p in cards):
+            out.append(f"  ❗ G2Bulk просит сервер, а в карточках {name} нет поля сервера")
+    except Exception:
+        pass
+    for gid, p in cards:
+        for problem in _g2_card_problems(gid, p, prices, names):
+            out.append(f"  ❗ {p.get('title', gid)} ({gid}): {problem}")
+    if len(out) == 1:
+        out[0] += " — все карточки ✅"
+    return out
+
+
+def _g2_card_problems(card_id, product, prices, names):
+    """Чего не хватит для автовыдачи по карточке GGSel: поля ID, вариантов, пакетов. -> список причин."""
+    bad = []
+    if product.get("fixed_amount"):
+        if product.get("exact_packs") and int(product["fixed_amount"]) not in prices:
+            bad.append(f"в G2Bulk нет пакета {product['fixed_amount']}")
+        elif not g2bulk.split(int(product["fixed_amount"]), prices):
+            bad.append(f"{product['fixed_amount']} нельзя собрать из пакетов G2Bulk")
+    if product.get("fixed_item") and product["fixed_item"] not in names:
+        bad.append(f"«{product['fixed_item']}» нет в каталоге G2Bulk")
+    if not str(card_id).isdigit():
+        return bad
+    data = _card_data(card_id)
+    if not data:
+        return bad + ["карточку не удалось прочитать через API GGSel"]
+    opts = [(str(o.get("label") or o.get("name") or ""),
+             [v for v in o.get("variants") or [] if str(v.get("visible", 1)) != "0"]) for o in data.get("options") or []]
+    if not any(_option_name_match(label, product["id_option"]) for label, _v in opts):
+        bad.append(f"нет поля для ID игрока (ищу «{product['id_option']}»; поля: "
+                   f"{', '.join(label for label, _v in opts) or 'нет'})")
+    if product.get("fixed_amount") or product.get("fixed_item"):
+        return bad
+    item = next(((label, vs) for label, vs in opts if vs and _option_name_match(label, product.get("item_option", ""))),
+                None)
+    if not item:
+        return bad + [f"нет поля с выбором товара (ищу «{product.get('item_option')}»)"]
+    for v in item[1]:
+        text = _strip_price_mod(v.get("text") or v.get("value") or "")
+        named = _g2_named_item(product, text)
+        if named:
+            if named not in names:
+                bad.append(f"вариант «{text}»: «{named}» нет в каталоге G2Bulk")
+            continue
+        if product.get("exact_packs"):
+            nums = _pack_numbers(text)
+            if not nums or any(q not in prices for q in nums):
+                bad.append(f"вариант «{text}»: нет такого пакета в G2Bulk")
+            continue
+        n = _parse_number(text)
+        if not n or not g2bulk.split(n * int(product.get("multiplier", 1)), prices):
+            bad.append(f"вариант «{text}» не собрать из пакетов G2Bulk")
+    return bad
+
+
 class _Manual(Exception):
     """Заказ нельзя выдать автоматически: причина уходит в группу."""
 
 
 def _g2_plan_amount(product, chosen, info):
     """Режим «количество»: монеты/золото раскладываются на пакеты. -> (план, описание)"""
+    if product.get("exact_packs") and product.get("item_option") != "quantity":
+        qty = _g2_qty(info)
+        if qty > int(product.get("max_qty", 10)):
+            raise _Manual(f"количество {qty} — больше обычного, проверьте заказ")
+        return _g2_plan_exact(product, _pack_numbers(chosen) * qty)
     if product.get("item_option") == "quantity":
         amount = _parse_number(str((info or {}).get("cnt_goods") or ""))
     else:
@@ -4441,6 +4524,58 @@ def _g2_plan_named(product, chosen):
     raise _Manual(f"вариант «{chosen.strip()}» не найден в каталоге G2Bulk")
 
 
+def _g2_qty(info):
+    """Сколько штук купил покупатель (поле количества GGSel), не меньше 1."""
+    try:
+        return max(1, int(float(str((info or {}).get("cnt_goods") or 1).replace(",", "."))))
+    except (TypeError, ValueError):
+        return 1
+
+
+def _g2_plan_fixed(product, info):
+    """Карточка на один номинал (fixed_amount) или один товар каталога (fixed_item) × количество. -> (план, описание)"""
+    qty = _g2_qty(info)
+    if qty > int(product.get("max_qty", 10)):
+        raise _Manual(f"количество {qty} — больше обычного, проверьте заказ")
+    if product.get("fixed_item"):
+        item = product["fixed_item"]
+        return [item] * qty, item + (f" ×{qty}" if qty > 1 else "")
+    if product.get("exact_packs"):
+        return _g2_plan_exact(product, [int(product["fixed_amount"])] * qty)
+    return _g2_plan_amount(product, str(int(product["fixed_amount"]) * qty), {})
+
+
+_PACK_NUM = r"\d{1,3}(?:[ \u00a0]\d{3})+(?!\d)|\d+"
+
+
+def _pack_numbers(text):
+    """«980 Астроников (+1400 RUB)» -> [980]; «6480 + 980» -> [6480, 980] (числа до скобки с ценой)."""
+    return [int(re.sub(r"\D", "", x)) for x in re.findall(_PACK_NUM, _strip_price_mod(str(text or "")).split("(")[0])]
+
+
+def _g2_plan_exact(product, sizes):
+    """exact_packs: каждый номинал — ровно такой пакет каталога (бонусы игры зависят от пакета,
+    поэтому 6480 не собирается из 1980 + 980 + …). -> (план, описание)"""
+    try:
+        packs = _g2_packs(product)
+    except Exception as e:
+        raise _Manual(f"каталог G2Bulk не получен: {_hide(e)[:150]}")
+    missing = [q for q in sizes if q not in packs]
+    if not sizes or missing:
+        raise _Manual(f"в G2Bulk нет пакета {', '.join(map(str, missing)) or '?'} "
+                      f"(есть: {', '.join(map(str, sorted(packs))) or 'нет'})")
+    total = sum(sizes)
+    return [packs[q][0] for q in sizes], f"{total} {product.get('unit_title') or product.get('unit', '')}".strip()
+
+
+def _g2_named_item(product, chosen):
+    """named_items {"регулярка": "товар каталога"}: вариант карточки — не число, а товар (например, пропуск)."""
+    for rx, name in (product.get("named_items") or {}).items():
+        if re.search(rx, str(chosen or ""), re.I):
+            return name
+    return None
+
+
 def _g2_extra(product, options):
     """Доп. товар из отдельного поля (например, «Нужен пропуск?»). -> список частей плана"""
     if not product.get("extra_option"):
@@ -4465,8 +4600,9 @@ def _deliver_g2bulk(invoice_id, product, info, resume=None):
                     resume.get("amount"), resume["plan"])
         return
     options = _options(info or {})
+    fixed = product.get("fixed_amount") or product.get("fixed_item")   # карточка на один товар/номинал
     item_key = product.get("item_option") or product.get("amount_option")
-    chosen = _find_option(options, item_key) if item_key != "quantity" else ""
+    chosen = "" if fixed or item_key == "quantity" or not item_key else _find_option(options, item_key)
     player_id = _parse_g2_id(product, _find_option(options, product["id_option"]))
     server_id = None
     if product.get("server_option"):
@@ -4474,9 +4610,14 @@ def _deliver_g2bulk(invoice_id, product, info, resume=None):
     try:
         if not player_id or (product.get("server_option") and not server_id):
             raise _Manual("не нашёл ID игрока" + (" или сервер" if product.get("server_option") else ""))
-        if item_key != "quantity" and not chosen:
+        named = _g2_named_item(product, chosen) if chosen else None
+        if fixed:
+            plan, what = _g2_plan_fixed(product, info)
+        elif named:
+            plan, what = [named], named
+        elif item_key != "quantity" and not chosen:
             raise _Manual("не нашёл выбранный товар")
-        if product.get("mode") == "catalogue":
+        elif product.get("mode") == "catalogue":
             plan, what = _g2_plan_named(product, chosen)
         else:
             plan, what = _g2_plan_amount(product, chosen, info)

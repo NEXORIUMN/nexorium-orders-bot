@@ -14,7 +14,9 @@
     "activation_limit": 1,
     "min_score": 5,
     "min_text": 0,
-    "check_every": 180, "need_request": true, "wait_days": 14
+    "check_every": 180,
+    "need_request": true,
+    "wait_days": 14
   },
   "uc_packs": {
     "_comment": "Пакеты PUBG UC в EpinBy. ids - товары по порядку: основной, затем запасные. price - для выбора самой дешёвой комбинации.",
@@ -904,6 +906,99 @@
       "pup_codes": true,
       "g2_codes": true,
       "howto": "Как активировать:\n▪️ Откройте в браузере roblox.com/redeem (с телефона тоже через браузер — в приложении коды не активируются).\n▪️ Войдите в свой аккаунт Roblox → введите код → «Redeem» (Активировать).\n▪️ Если код на сумму в долларах — на аккаунте появится Roblox Credit: его можно потратить на Robux или Premium (Get Robux → выбрать пакет → оплатить Roblox Credit).\n\n❗ Важно:\n• Если кодов несколько — активируйте все по очереди.\n• Если код не активируется — напишите сюда в чат, менеджер поможет. Пожалуйста, не открывайте спор."
+    },
+    "_petit_planet_help": {
+      "_comment": "Petit Planet через G2Bulk (игра petit_planet_un, пакеты 60/300/980/1980/3280/6480 и «Planet Nurturing Pass»), пополнение по UID. Номинал выдаётся ровно тем же пакетом (exact_packs): бонусы игры зависят от пакета, поэтому 6480 не собирается из мелких. Карточки на один номинал — fixed_amount (× количество в заказе), пропуск — fixed_item, общая карточка — номинал из поля «желаемый товар». Режим тест/боевой — общий для G2Bulk (G2BULK_DRY_RUN)."
+    },
+    "105641825": {
+      "title": "Petit Planet астроники",
+      "kind": "g2bulk",
+      "group": "Petit Planet",
+      "game": "petit_planet_un",
+      "unit": "",
+      "unit_title": "астроников",
+      "id_option": "uid|id|айди|юид",
+      "item_option": "желаемый товар|товар|астроник|пакет|номинал|количество",
+      "named_items": {
+        "пропуск|планетян|pass|nurturing": "Planet Nurturing Pass"
+      },
+      "exact_packs": true
+    },
+    "105641863": {
+      "title": "Petit Planet 60 астроников",
+      "kind": "g2bulk",
+      "group": "Petit Planet",
+      "game": "petit_planet_un",
+      "unit": "",
+      "unit_title": "астроников",
+      "id_option": "uid|id|айди|юид",
+      "fixed_amount": 60,
+      "exact_packs": true
+    },
+    "105641874": {
+      "title": "Petit Planet 300 астроников",
+      "kind": "g2bulk",
+      "group": "Petit Planet",
+      "game": "petit_planet_un",
+      "unit": "",
+      "unit_title": "астроников",
+      "id_option": "uid|id|айди|юид",
+      "fixed_amount": 300,
+      "exact_packs": true
+    },
+    "105641879": {
+      "title": "Petit Planet 980 астроников",
+      "kind": "g2bulk",
+      "group": "Petit Planet",
+      "game": "petit_planet_un",
+      "unit": "",
+      "unit_title": "астроников",
+      "id_option": "uid|id|айди|юид",
+      "fixed_amount": 980,
+      "exact_packs": true
+    },
+    "105641951": {
+      "title": "Petit Planet 1980 астроников",
+      "kind": "g2bulk",
+      "group": "Petit Planet",
+      "game": "petit_planet_un",
+      "unit": "",
+      "unit_title": "астроников",
+      "id_option": "uid|id|айди|юид",
+      "fixed_amount": 1980,
+      "exact_packs": true
+    },
+    "105641969": {
+      "title": "Petit Planet 3280 астроников",
+      "kind": "g2bulk",
+      "group": "Petit Planet",
+      "game": "petit_planet_un",
+      "unit": "",
+      "unit_title": "астроников",
+      "id_option": "uid|id|айди|юид",
+      "fixed_amount": 3280,
+      "exact_packs": true
+    },
+    "105641978": {
+      "title": "Petit Planet 6480 астроников",
+      "kind": "g2bulk",
+      "group": "Petit Planet",
+      "game": "petit_planet_un",
+      "unit": "",
+      "unit_title": "астроников",
+      "id_option": "uid|id|айди|юид",
+      "fixed_amount": 6480,
+      "exact_packs": true
+    },
+    "105641990": {
+      "title": "Petit Planet Пропуск планетянина",
+      "kind": "g2bulk",
+      "group": "Petit Planet",
+      "game": "petit_planet_un",
+      "unit": "",
+      "id_option": "uid|id|айди|юид",
+      "mode": "catalogue",
+      "fixed_item": "Planet Nurturing Pass"
     }
   }
 }

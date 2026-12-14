@@ -95,9 +95,23 @@ def catalogue(game, fresh=False):
     return items
 
 
-def fields(game):
+_fields_cache = {}   # game -> (время, (поля, примечание))
+
+
+def fields_info(game):
+    """-> (["userid", "serverid", ...], примечание G2Bulk к игре)."""
+    hit = _fields_cache.get(game)
+    if hit and time.time() - hit[0] < 3600:
+        return hit[1]
     data = _request("POST", "/games/fields", {"game": game}, auth=False)
-    return (data.get("info") or {}).get("fields") or []
+    info = data.get("info") or {}
+    result = (list(info.get("fields") or []), str(info.get("notes") or ""))
+    _fields_cache[game] = (time.time(), result)
+    return result
+
+
+def fields(game):
+    return fields_info(game)[0]
 
 
 _servers_cache = {}   # game -> (время, {значение server_id: название})
@@ -115,9 +129,35 @@ def servers(game):
             _servers_cache[game] = (time.time(), {})
             return {}
         raise
-    result = {str(k): str(v) for k, v in (data.get("servers") or {}).items()}
+    result = _servers_from(data)
     _servers_cache[game] = (time.time(), result)
     return result
+
+
+def _servers_from(data):
+    """Список серверов из ответа в любом виде: {"servers": {значение: название}} / список / вложенный info."""
+    raw = data.get("servers") if isinstance(data, dict) else None
+    if raw is None and isinstance(data, dict):
+        raw = (data.get("info") or {}).get("servers") or data.get("data")
+    if isinstance(raw, dict):
+        return {str(k): str(v) for k, v in raw.items()}
+    out = {}
+    for it in raw or []:
+        if isinstance(it, dict):
+            val = it.get("value") or it.get("id") or it.get("code") or it.get("name")
+            if val is not None:
+                out[str(val)] = str(it.get("name") or it.get("title") or val)
+        elif it is not None:
+            out[str(it)] = str(it)
+    return out
+
+
+def servers_raw(game):
+    """Для диагностики (/g2game): -> (код ответа или None, ответ)."""
+    try:
+        return 200, _request("POST", "/games/servers", {"game": game}, auth=False)
+    except G2Error as e:
+        return e.http_status, e.message
 
 
 def check_player(game, user_id, server_id=None):

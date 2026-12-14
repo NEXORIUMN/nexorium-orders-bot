@@ -924,7 +924,23 @@
       },
       "exact_packs": true,
       "server_auto": true,
-      "server_option": "сервер|server|регион"
+      "server_option": "сервер|server|регион",
+      "server_candidates": [
+        "os_asia",
+        "os_usa",
+        "os_euro",
+        "os_cht",
+        "Asia",
+        "America",
+        "Europe",
+        "TW, HK, MO"
+      ],
+      "server_by_uid_prefix": {
+        "6": "usa|america",
+        "7": "euro",
+        "8": "asia",
+        "9": "cht|tw"
+      }
     },
     "105641863": {
       "title": "Petit Planet 60 астроников",
@@ -937,7 +953,23 @@
       "fixed_amount": 60,
       "exact_packs": true,
       "server_auto": true,
-      "server_option": "сервер|server|регион"
+      "server_option": "сервер|server|регион",
+      "server_candidates": [
+        "os_asia",
+        "os_usa",
+        "os_euro",
+        "os_cht",
+        "Asia",
+        "America",
+        "Europe",
+        "TW, HK, MO"
+      ],
+      "server_by_uid_prefix": {
+        "6": "usa|america",
+        "7": "euro",
+        "8": "asia",
+        "9": "cht|tw"
+      }
     },
     "105641874": {
       "title": "Petit Planet 300 астроников",
@@ -950,7 +982,23 @@
       "fixed_amount": 300,
       "exact_packs": true,
       "server_auto": true,
-      "server_option": "сервер|server|регион"
+      "server_option": "сервер|server|регион",
+      "server_candidates": [
+        "os_asia",
+        "os_usa",
+        "os_euro",
+        "os_cht",
+        "Asia",
+        "America",
+        "Europe",
+        "TW, HK, MO"
+      ],
+      "server_by_uid_prefix": {
+        "6": "usa|america",
+        "7": "euro",
+        "8": "asia",
+        "9": "cht|tw"
+      }
     },
     "105641879": {
       "title": "Petit Planet 980 астроников",
@@ -963,7 +1011,23 @@
       "fixed_amount": 980,
       "exact_packs": true,
       "server_auto": true,
-      "server_option": "сервер|server|регион"
+      "server_option": "сервер|server|регион",
+      "server_candidates": [
+        "os_asia",
+        "os_usa",
+        "os_euro",
+        "os_cht",
+        "Asia",
+        "America",
+        "Europe",
+        "TW, HK, MO"
+      ],
+      "server_by_uid_prefix": {
+        "6": "usa|america",
+        "7": "euro",
+        "8": "asia",
+        "9": "cht|tw"
+      }
     },
     "105641951": {
       "title": "Petit Planet 1980 астроников",
@@ -976,7 +1040,23 @@
       "fixed_amount": 1980,
       "exact_packs": true,
       "server_auto": true,
-      "server_option": "сервер|server|регион"
+      "server_option": "сервер|server|регион",
+      "server_candidates": [
+        "os_asia",
+        "os_usa",
+        "os_euro",
+        "os_cht",
+        "Asia",
+        "America",
+        "Europe",
+        "TW, HK, MO"
+      ],
+      "server_by_uid_prefix": {
+        "6": "usa|america",
+        "7": "euro",
+        "8": "asia",
+        "9": "cht|tw"
+      }
     },
     "105641969": {
       "title": "Petit Planet 3280 астроников",
@@ -989,7 +1069,23 @@
       "fixed_amount": 3280,
       "exact_packs": true,
       "server_auto": true,
-      "server_option": "сервер|server|регион"
+      "server_option": "сервер|server|регион",
+      "server_candidates": [
+        "os_asia",
+        "os_usa",
+        "os_euro",
+        "os_cht",
+        "Asia",
+        "America",
+        "Europe",
+        "TW, HK, MO"
+      ],
+      "server_by_uid_prefix": {
+        "6": "usa|america",
+        "7": "euro",
+        "8": "asia",
+        "9": "cht|tw"
+      }
     },
     "105641978": {
       "title": "Petit Planet 6480 астроников",
@@ -1002,7 +1098,23 @@
       "fixed_amount": 6480,
       "exact_packs": true,
       "server_auto": true,
-      "server_option": "сервер|server|регион"
+      "server_option": "сервер|server|регион",
+      "server_candidates": [
+        "os_asia",
+        "os_usa",
+        "os_euro",
+        "os_cht",
+        "Asia",
+        "America",
+        "Europe",
+        "TW, HK, MO"
+      ],
+      "server_by_uid_prefix": {
+        "6": "usa|america",
+        "7": "euro",
+        "8": "asia",
+        "9": "cht|tw"
+      }
     },
     "105641990": {
       "title": "Petit Planet Пропуск планетянина",
@@ -1014,7 +1126,23 @@
       "mode": "catalogue",
       "fixed_item": "Planet Nurturing Pass",
       "server_auto": true,
-      "server_option": "сервер|server|регион"
+      "server_option": "сервер|server|регион",
+      "server_candidates": [
+        "os_asia",
+        "os_usa",
+        "os_euro",
+        "os_cht",
+        "Asia",
+        "America",
+        "Europe",
+        "TW, HK, MO"
+      ],
+      "server_by_uid_prefix": {
+        "6": "usa|america",
+        "7": "euro",
+        "8": "asia",
+        "9": "cht|tw"
+      }
     }
   }
 }

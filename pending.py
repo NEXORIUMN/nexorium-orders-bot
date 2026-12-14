@@ -70,6 +70,7 @@ COMMANDS_TOSTOCK = ("tostock",)
 COMMANDS_PROMO = ("promo", "промо")
 COMMANDS_CREW = ("crew", "крю", "отряд")
 COMMANDS_G2 = ("g2", "g2bulk")
+COMMANDS_G2GAME = ("g2game",)
 
 
 def _chat_text(inv):
@@ -826,6 +827,7 @@ HELP = (
     "/crew 12345678 стоп — остановить\n"
     "/pup fortnite crew — поиск в каталоге PacketUP HUB, без покупки\n"
     "/g2 playstation turkey — поиск кодов в G2Bulk (запасной поставщик PSN и App Store), без покупки\n"
+    "/g2game petit_planet_un 812345678 — что G2Bulk требует для игры (поля, серверы) и на каком сервере игрок\n"
     "/fncheck FNCREW-XXXX-XXXX-XXXX — статус ключа на bypriceactivate.pro (зачислен или нет)\n"
     "/epinorder 145018 — заказ EpinBy: статус и что бот видит в поле с кодом\n"
     "/stock — запас кодов: купленные, но не отправленные (новые заказы берут код отсюда)\n"
@@ -835,6 +837,45 @@ HELP = (
     "/promo — промокоды за отзывы 5⭐: как работают и последние выданные\n"
     "/promo 12345678 — создать промокод и отправить покупателю этого заказа вручную"
 )
+
+
+def _g2game_text(args):
+    """/g2game игра [UID]: что G2Bulk требует для игры (поля, серверы) и где находит игрока. Ничего не покупает."""
+    import g2bulk
+    import autodelivery
+    parts = args.split()
+    if not parts:
+        return "Пример: /g2game petit_planet_un 812345678 — поля и серверы игры G2Bulk, поиск игрока по UID"
+    game, uid = parts[0], (parts[1] if len(parts) > 1 else None)
+    lines = [f"🎮 G2Bulk: {game}"]
+    try:
+        flds, notes = g2bulk.fields_info(game)
+        lines.append(f"Поля: {', '.join(flds) or '—'}" + (f"\nПодсказка: {notes}" if notes else ""))
+    except Exception as e:
+        lines.append(f"Поля: ошибка {str(e)[:150]}")
+    code, raw = g2bulk.servers_raw(game)
+    lines.append(f"Серверы (ответ {code}): {str(raw)[:600]}")
+    try:
+        cat = g2bulk.catalogue(game, fresh=True)
+        lines.append("Каталог: " + ", ".join(f"{i.get('name')} ${float(i.get('amount') or 0):.2f}" for i in cat[:20]))
+    except Exception as e:
+        lines.append(f"Каталог: ошибка {str(e)[:150]}")
+    if uid:
+        cands = []
+        for k, p in (autodelivery._config or {}).get("ggsel_products", {}).items():
+            if isinstance(p, dict) and p.get("game") == game and p.get("server_candidates"):
+                cands = autodelivery._server_candidates(p, uid)
+                break
+        try:
+            srv = list(g2bulk.servers(game))
+        except Exception:
+            srv = []
+        lines.append(f"Поиск игрока {uid}:")
+        for s in [None] + (srv or cands):
+            valid, nick = g2bulk.check_player(game, uid, s)
+            mark = {True: "✅ найден", False: "❌ нет", None: "⚠️ не проверить"}[valid]
+            lines.append(f"• {s or 'без сервера'}: {mark}" + (f" ({nick})" if nick else ""))
+    return "\n".join(lines)
 
 
 def _stock_command(cmd, args):
@@ -941,7 +982,7 @@ def _handle_message(msg):
              or cmd in COMMANDS_CODE or cmd in COMMANDS_CHAT or cmd in COMMANDS_PUP or cmd in COMMANDS_FNCHECK
              or cmd in COMMANDS_EPORDER or cmd in COMMANDS_STOCK or cmd in COMMANDS_STOCKADD
              or cmd in COMMANDS_STOCKDEL or cmd in COMMANDS_TOSTOCK or cmd in COMMANDS_PROMO or cmd in COMMANDS_CREW
-             or cmd in COMMANDS_G2
+             or cmd in COMMANDS_G2 or cmd in COMMANDS_G2GAME
              or cmd in ("start", "help"))
     if not known:
         return
@@ -1023,6 +1064,15 @@ def _handle_message(msg):
                 text = f"❌ /fncheck: ошибка {_hide(e)[:200]}"
             _send(chat_id, html.escape(text)[:4000], reply_to=msg.get("message_id"))
         threading.Thread(target=work_fn, daemon=True).start()
+        return
+    if cmd in COMMANDS_G2GAME:
+        def work_g2game():
+            try:
+                text = _g2game_text(args)
+            except Exception as e:
+                text = f"❌ /g2game: ошибка {_hide(e)[:200]}"
+            _send(chat_id, html.escape(text)[:4000], reply_to=msg.get("message_id"))
+        threading.Thread(target=work_g2game, daemon=True).start()
         return
     if cmd in COMMANDS_G2:
         def work_g2():

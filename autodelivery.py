@@ -4412,8 +4412,13 @@ def _g2_group_report(name, cards):
         if "serverid" in g2bulk.fields(game):
             if any(p.get("server_auto") for _g, p in cards):
                 srv = g2bulk.servers(game)
-                out.append(f"  сервер — по UID покупателя (G2Bulk ищет игрока на серверах: "
-                           f"{', '.join(srv.values()) or 'список пуст'})")
+                if srv:
+                    out.append(f"  сервер — по UID покупателя (G2Bulk ищет игрока на серверах: {', '.join(srv.values())})")
+                else:
+                    cands = next((p.get("server_candidates") for _g, p in cards if p.get("server_candidates")), [])
+                    notes = g2bulk.fields_info(game)[1]
+                    out.append(f"  сервер — по UID покупателя; списка серверов G2Bulk не даёт, пробую: "
+                               f"{', '.join(cands) or 'нечего'}" + (f". Подсказка G2Bulk: {notes[:150]}" if notes else ""))
             elif not any(p.get("server_option") for _g, p in cards):
                 out.append(f"  ❗ G2Bulk просит сервер, а в карточках {name} нет поля сервера")
     except Exception as e:
@@ -4538,10 +4543,16 @@ def _g2_server_for(product, player_id, chosen=None):
     game = product["game"]
     try:
         servers = g2bulk.servers(game)
+        need = "serverid" in g2bulk.fields(game)
     except Exception as e:
         raise _Manual(f"список серверов G2Bulk не получен: {_hide(e)[:120]}")
     if not servers:
-        return None
+        if not need:
+            return None
+        # G2Bulk требует сервер, но списка не даёт — пробуем названия из настроек (server_candidates)
+        servers = {c: c for c in _server_candidates(product, player_id)}
+        if not servers:
+            raise _Manual("G2Bulk требует сервер, а списка серверов не даёт — выдайте вручную")
     text = _clean(chosen) if chosen else ""
     if text:
         for ru, en in _SERVER_WORDS.items():
@@ -4558,6 +4569,8 @@ def _g2_server_for(product, player_id, chosen=None):
             unsure.append(key)
     if len(found) == 1:
         return found[0][0]
+    if len(found) > 1 and len({str(n or "").strip().lower() for _k, n in found}) == 1 and found[0][1]:
+        return found[0][0]      # один и тот же игрок: разные написания одного сервера — берём первое
     names = ", ".join(servers.values())
     if len(found) > 1:
         raise _Manual(f"игрок {player_id} есть на нескольких серверах G2Bulk: "
@@ -4566,6 +4579,17 @@ def _g2_server_for(product, player_id, chosen=None):
         raise _Manual(f"G2Bulk не смог проверить, на каком сервере игрок {player_id} (серверы: {names}) — "
                       f"уточните у покупателя")
     raise _Manual(f"G2Bulk не нашёл игрока {player_id} ни на одном сервере ({names}) — проверьте UID")
+
+
+def _server_candidates(product, player_id):
+    """server_candidates из настроек; сначала — подходящие по первой цифре UID (server_by_uid_prefix)."""
+    cands = list(product.get("server_candidates") or [])
+    first = str(player_id or "")[:1]
+    pref = re.compile(product["server_by_uid_prefix"][first], re.I) \
+        if first in (product.get("server_by_uid_prefix") or {}) else None
+    if pref:
+        cands.sort(key=lambda c: 0 if pref.search(c) else 1)
+    return cands
 
 
 def _g2_qty(info):

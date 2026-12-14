@@ -908,7 +908,7 @@
       "howto": "Как активировать:\n▪️ Откройте в браузере roblox.com/redeem (с телефона тоже через браузер — в приложении коды не активируются).\n▪️ Войдите в свой аккаунт Roblox → введите код → «Redeem» (Активировать).\n▪️ Если код на сумму в долларах — на аккаунте появится Roblox Credit: его можно потратить на Robux или Premium (Get Robux → выбрать пакет → оплатить Roblox Credit).\n\n❗ Важно:\n• Если кодов несколько — активируйте все по очереди.\n• Если код не активируется — напишите сюда в чат, менеджер поможет. Пожалуйста, не открывайте спор."
     },
     "_petit_planet_help": {
-      "_comment": "Petit Planet через G2Bulk (игра petit_planet_un, пакеты 60/300/980/1980/3280/6480 и «Planet Nurturing Pass»), пополнение по UID. Номинал выдаётся ровно тем же пакетом (exact_packs): бонусы игры зависят от пакета, поэтому 6480 не собирается из мелких. Карточки на один номинал — fixed_amount (× количество в заказе), пропуск — fixed_item, общая карточка — номинал из поля «желаемый товар». Режим тест/боевой — общий для G2Bulk (G2BULK_DRY_RUN). Сервер G2Bulk (обязателен для этой игры): из поля «сервер» карточки, если оно есть, иначе бот сам находит сервер, где G2Bulk видит игрока с таким UID (server_auto)."
+      "_comment": "Petit Planet через G2Bulk (игра petit_planet_un, пакеты 60/300/980/1980/3280/6480 и «Planet Nurturing Pass»), пополнение по UID. Номинал выдаётся ровно тем же пакетом (exact_packs): бонусы игры зависят от пакета, поэтому 6480 не собирается из мелких. Карточки на один номинал — fixed_amount (× количество в заказе), пропуск — fixed_item, общая карточка — номинал из поля «желаемый товар». Режим тест/боевой — общий для G2Bulk (G2BULK_DRY_RUN). Сервер G2Bulk (обязателен; списка серверов G2Bulk не даёт и игрока по-настоящему не проверяет): из поля «сервер» карточки, если оно есть, иначе по первой цифре 9-значного UID, как у игр HoYoverse: 6 — os_usa (Америка), 7 — os_euro (Европа), 8 — os_asia (Азия), 9 — os_cht (TW/HK/MO). Проверено /g2game 14.12.2026."
     },
     "105641825": {
       "title": "Petit Planet астроники",
@@ -925,21 +925,17 @@
       "exact_packs": true,
       "server_auto": true,
       "server_option": "сервер|server|регион",
-      "server_candidates": [
-        "os_asia",
-        "os_usa",
-        "os_euro",
-        "os_cht",
-        "Asia",
-        "America",
-        "Europe",
-        "TW, HK, MO"
-      ],
-      "server_by_uid_prefix": {
-        "6": "usa|america",
-        "7": "euro",
-        "8": "asia",
-        "9": "cht|tw"
+      "server_from_uid": {
+        "6": "os_usa",
+        "7": "os_euro",
+        "8": "os_asia",
+        "9": "os_cht"
+      },
+      "server_words": {
+        "америк|america|usa|сша": "os_usa",
+        "европ|europe|euro": "os_euro",
+        "тайван|гонконг|макао|tw|hk|mo|cht": "os_cht",
+        "ази|asia": "os_asia"
       }
     },
     "105641863": {
@@ -954,21 +950,17 @@
       "exact_packs": true,
       "server_auto": true,
       "server_option": "сервер|server|регион",
-      "server_candidates": [
-        "os_asia",
-        "os_usa",
-        "os_euro",
-        "os_cht",
-        "Asia",
-        "America",
-        "Europe",
-        "TW, HK, MO"
-      ],
-      "server_by_uid_prefix": {
-        "6": "usa|america",
-        "7": "euro",
-        "8": "asia",
-        "9": "cht|tw"
+      "server_from_uid": {
+        "6": "os_usa",
+        "7": "os_euro",
+        "8": "os_asia",
+        "9": "os_cht"
+      },
+      "server_words": {
+        "америк|america|usa|сша": "os_usa",
+        "европ|europe|euro": "os_euro",
+        "тайван|гонконг|макао|tw|hk|mo|cht": "os_cht",
+        "ази|asia": "os_asia"
       }
     },
     "105641874": {
@@ -983,21 +975,17 @@
       "exact_packs": true,
       "server_auto": true,
       "server_option": "сервер|server|регион",
-      "server_candidates": [
-        "os_asia",
-        "os_usa",
-        "os_euro",
-        "os_cht",
-        "Asia",
-        "America",
-        "Europe",
-        "TW, HK, MO"
-      ],
-      "server_by_uid_prefix": {
-        "6": "usa|america",
-        "7": "euro",
-        "8": "asia",
-        "9": "cht|tw"
+      "server_from_uid": {
+        "6": "os_usa",
+        "7": "os_euro",
+        "8": "os_asia",
+        "9": "os_cht"
+      },
+      "server_words": {
+        "америк|america|usa|сша": "os_usa",
+        "европ|europe|euro": "os_euro",
+        "тайван|гонконг|макао|tw|hk|mo|cht": "os_cht",
+        "ази|asia": "os_asia"
       }
     },
     "105641879": {
@@ -1012,21 +1000,17 @@
       "exact_packs": true,
       "server_auto": true,
       "server_option": "сервер|server|регион",
-      "server_candidates": [
-        "os_asia",
-        "os_usa",
-        "os_euro",
-        "os_cht",
-        "Asia",
-        "America",
-        "Europe",
-        "TW, HK, MO"
-      ],
-      "server_by_uid_prefix": {
-        "6": "usa|america",
-        "7": "euro",
-        "8": "asia",
-        "9": "cht|tw"
+      "server_from_uid": {
+        "6": "os_usa",
+        "7": "os_euro",
+        "8": "os_asia",
+        "9": "os_cht"
+      },
+      "server_words": {
+        "америк|america|usa|сша": "os_usa",
+        "европ|europe|euro": "os_euro",
+        "тайван|гонконг|макао|tw|hk|mo|cht": "os_cht",
+        "ази|asia": "os_asia"
       }
     },
     "105641951": {
@@ -1041,21 +1025,17 @@
       "exact_packs": true,
       "server_auto": true,
       "server_option": "сервер|server|регион",
-      "server_candidates": [
-        "os_asia",
-        "os_usa",
-        "os_euro",
-        "os_cht",
-        "Asia",
-        "America",
-        "Europe",
-        "TW, HK, MO"
-      ],
-      "server_by_uid_prefix": {
-        "6": "usa|america",
-        "7": "euro",
-        "8": "asia",
-        "9": "cht|tw"
+      "server_from_uid": {
+        "6": "os_usa",
+        "7": "os_euro",
+        "8": "os_asia",
+        "9": "os_cht"
+      },
+      "server_words": {
+        "америк|america|usa|сша": "os_usa",
+        "европ|europe|euro": "os_euro",
+        "тайван|гонконг|макао|tw|hk|mo|cht": "os_cht",
+        "ази|asia": "os_asia"
       }
     },
     "105641969": {
@@ -1070,21 +1050,17 @@
       "exact_packs": true,
       "server_auto": true,
       "server_option": "сервер|server|регион",
-      "server_candidates": [
-        "os_asia",
-        "os_usa",
-        "os_euro",
-        "os_cht",
-        "Asia",
-        "America",
-        "Europe",
-        "TW, HK, MO"
-      ],
-      "server_by_uid_prefix": {
-        "6": "usa|america",
-        "7": "euro",
-        "8": "asia",
-        "9": "cht|tw"
+      "server_from_uid": {
+        "6": "os_usa",
+        "7": "os_euro",
+        "8": "os_asia",
+        "9": "os_cht"
+      },
+      "server_words": {
+        "америк|america|usa|сша": "os_usa",
+        "европ|europe|euro": "os_euro",
+        "тайван|гонконг|макао|tw|hk|mo|cht": "os_cht",
+        "ази|asia": "os_asia"
       }
     },
     "105641978": {
@@ -1099,21 +1075,17 @@
       "exact_packs": true,
       "server_auto": true,
       "server_option": "сервер|server|регион",
-      "server_candidates": [
-        "os_asia",
-        "os_usa",
-        "os_euro",
-        "os_cht",
-        "Asia",
-        "America",
-        "Europe",
-        "TW, HK, MO"
-      ],
-      "server_by_uid_prefix": {
-        "6": "usa|america",
-        "7": "euro",
-        "8": "asia",
-        "9": "cht|tw"
+      "server_from_uid": {
+        "6": "os_usa",
+        "7": "os_euro",
+        "8": "os_asia",
+        "9": "os_cht"
+      },
+      "server_words": {
+        "америк|america|usa|сша": "os_usa",
+        "европ|europe|euro": "os_euro",
+        "тайван|гонконг|макао|tw|hk|mo|cht": "os_cht",
+        "ази|asia": "os_asia"
       }
     },
     "105641990": {
@@ -1127,21 +1099,17 @@
       "fixed_item": "Planet Nurturing Pass",
       "server_auto": true,
       "server_option": "сервер|server|регион",
-      "server_candidates": [
-        "os_asia",
-        "os_usa",
-        "os_euro",
-        "os_cht",
-        "Asia",
-        "America",
-        "Europe",
-        "TW, HK, MO"
-      ],
-      "server_by_uid_prefix": {
-        "6": "usa|america",
-        "7": "euro",
-        "8": "asia",
-        "9": "cht|tw"
+      "server_from_uid": {
+        "6": "os_usa",
+        "7": "os_euro",
+        "8": "os_asia",
+        "9": "os_cht"
+      },
+      "server_words": {
+        "америк|america|usa|сша": "os_usa",
+        "европ|europe|euro": "os_euro",
+        "тайван|гонконг|макао|tw|hk|mo|cht": "os_cht",
+        "ази|asia": "os_asia"
       }
     }
   }

@@ -864,8 +864,8 @@ def _g2game_text(args):
     if uid:
         cands = []
         for k, p in (autodelivery._config or {}).get("ggsel_products", {}).items():
-            if isinstance(p, dict) and p.get("game") == game and p.get("server_candidates"):
-                cands = autodelivery._server_candidates(p, uid)
+            if isinstance(p, dict) and p.get("game") == game and (p.get("server_candidates") or p.get("server_from_uid")):
+                cands = autodelivery._server_candidates(p, uid) or sorted(set((p.get("server_from_uid") or {}).values()))
                 break
         try:
             srv = list(g2bulk.servers(game))

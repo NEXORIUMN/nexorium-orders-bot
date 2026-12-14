@@ -4412,8 +4412,11 @@ def _g2_group_report(name, cards):
         if "serverid" in g2bulk.fields(game):
             if any(p.get("server_auto") for _g, p in cards):
                 srv = g2bulk.servers(game)
+                fu = next((p.get("server_from_uid") for _g, p in cards if p.get("server_from_uid")), None)
                 if srv:
                     out.append(f"  сервер — по UID покупателя (G2Bulk ищет игрока на серверах: {', '.join(srv.values())})")
+                elif fu:
+                    out.append("  сервер — по первой цифре UID: " + ", ".join(f"{d} → {v}" for d, v in sorted(fu.items())))
                 else:
                     cands = next((p.get("server_candidates") for _g, p in cards if p.get("server_candidates")), [])
                     notes = g2bulk.fields_info(game)[1]
@@ -4546,6 +4549,19 @@ def _g2_server_for(product, player_id, chosen=None):
         need = "serverid" in g2bulk.fields(game)
     except Exception as e:
         raise _Manual(f"список серверов G2Bulk не получен: {_hide(e)[:120]}")
+    if not servers and need and product.get("server_from_uid"):
+        # G2Bulk требует сервер, списка не даёт и игрока по-настоящему не проверяет (любой сервер — «valid»):
+        # сервер по UID, как у игр HoYoverse — первая цифра 9-значного UID (у 10-значного «1…» — вторая)
+        by_text = _server_from_text(product, chosen)
+        if by_text:
+            return by_text
+        uid = re.sub(r"\D", "", str(player_id or ""))
+        digit = uid[:1] if len(uid) == 9 else (uid[1:2] if len(uid) == 10 and uid.startswith("1") else "")
+        server = (product["server_from_uid"] or {}).get(digit)
+        if not server:
+            raise _Manual(f"не понял сервер по UID {player_id} (ожидаю 9 цифр, первая — "
+                          f"{'/'.join(sorted(product['server_from_uid']))}) — уточните у покупателя сервер и UID")
+        return server
     if not servers:
         if not need:
             return None
@@ -4579,6 +4595,17 @@ def _g2_server_for(product, player_id, chosen=None):
         raise _Manual(f"G2Bulk не смог проверить, на каком сервере игрок {player_id} (серверы: {names}) — "
                       f"уточните у покупателя")
     raise _Manual(f"G2Bulk не нашёл игрока {player_id} ни на одном сервере ({names}) — проверьте UID")
+
+
+def _server_from_text(product, chosen):
+    """Сервер из поля карточки «Сервер» (Азия / Америка / Европа / TW…) для server_from_uid. -> значение или None."""
+    text = _clean(chosen) if chosen else ""
+    if not text:
+        return None
+    for rx, server in (product.get("server_words") or {}).items():
+        if re.search(rx, text, re.I):
+            return server
+    return None
 
 
 def _server_candidates(product, player_id):
@@ -4724,8 +4751,9 @@ def _g2_execute(invoice_id, product, player_id, server_id, amount, plan):
     who = f"{player_id}" + (f" / сервер {server_id}" if server_id else "")
 
     valid, nickname = g2bulk.check_player(game, player_id, server_id)
-    if nickname and str(nickname).strip().upper() == str(player_id).strip().upper():
-        nickname = None   # некоторые игры вместо ника возвращают тот же ID
+    if nickname and (str(nickname).strip().upper() == str(player_id).strip().upper()
+                     or str(nickname).strip().lower() in ("na", "n/a", "-", "none", "null")):
+        nickname = None   # некоторые игры вместо ника возвращают тот же ID или «na»
     if valid is False:
         _set_status(invoice_id, status="manual", error="неверный ID")
         if not G2_DRY_RUN:

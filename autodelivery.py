@@ -25,7 +25,7 @@
                       Elite Pass по названию) в тестовом режиме. "0": боевой режим.
     BUYER_ERROR_MESSAGES - "on": при ошибках писать покупателю в чат GGSel.
                       По умолчанию выключено: при ошибке пишется только в группу.
-    USD_RUB_RATE    - свой курс доллара для строки «💰 Чистая прибыль» в отчёте о выдаче
+    USD_RUB_RATE    - свой курс (рублей за 1 USDT) для прибыли в отчёте о выдаче; по умолчанию — курс Rapira
                       (по какому покупаете USDT). Не задан — курс ЦБ, при его недоступности — курс EpinBy.
 
 Второй поставщик — G2Bulk (см. g2bulk.py). Товары с "kind": "g2bulk" в products.json.
@@ -170,8 +170,10 @@ def _get_record(invoice_id):
 # Выплата запоминается при старте заказа (start), закупка — в момент каждой покупки (_cost_add):
 # так прибыль верна и после перезапуска бота, и при досылке кода/ключа без новой покупки.
 #
-#   USD_RUB_RATE — свой курс доллара (по какому покупаете USDT для поставщиков), например 95.5.
-#                  Не задан — курс ЦБ (обновляется раз в 3 ч), если ЦБ недоступен — курс EpinBy.
+#   Прибыль показывается в USDT: выплата в рублях переводится по курсу покупки USDT на бирже Rapira
+#   (askPrice пары USDT/RUB, обновляется раз в 10 мин), закупка у поставщиков — в $ = USDT.
+#   USD_RUB_RATE — свой курс (рублей за 1 USDT), если нужен вместо Rapira, например 95.5.
+#                  Rapira недоступна — курс ЦБ, затем курс EpinBy.
 
 USD_RUB_RATE = os.getenv("USD_RUB_RATE", "").strip().replace(",", ".")
 RATES_TTL = 3 * 3600
@@ -214,15 +216,47 @@ def _rub_rates():
     return {"RUB": 1.0}, ""
 
 
+RAPIRA_URL = "https://api.rapira.net/open/market/rates"
+RAPIRA_TTL = 600
+_rapira_cache = {"ts": 0, "rate": None}
+
+
+def _rapira_usdt_rub():
+    """Курс покупки USDT за рубли на Rapira (askPrice пары USDT/RUB). -> рублей за 1 USDT или None."""
+    now = time.time()
+    if _rapira_cache["rate"] and now - _rapira_cache["ts"] < RAPIRA_TTL:
+        return _rapira_cache["rate"]
+    try:
+        r = requests.get(RAPIRA_URL, timeout=15)
+        for it in (r.json() or {}).get("data") or []:
+            if str(it.get("symbol") or "").upper() == "USDT/RUB":
+                rate = float(it.get("askPrice") or it.get("close") or 0)
+                if 20 < rate < 500:          # защита от мусора в ответе
+                    _rapira_cache.update(ts=now, rate=rate)
+                    return rate
+        print("Курс Rapira: пары USDT/RUB нет в ответе")
+    except Exception as e:
+        print("Курс Rapira не получен:", _hide(e)[:120])
+    return _rapira_cache["rate"]               # прошлый курс лучше, чем никакого
+
+
 def _usd_rub():
-    """-> (рублей за $1, откуда курс) или (None, "")."""
+    """-> (рублей за 1 USDT/$, откуда курс) или (None, ""). Сначала свой курс, затем Rapira, ЦБ, EpinBy."""
     try:
         if USD_RUB_RATE and float(USD_RUB_RATE) > 0:
             return float(USD_RUB_RATE), "свой"
     except ValueError:
         pass
+    rate = _rapira_usdt_rub()
+    if rate:
+        return rate, "Rapira"
     rub, src = _rub_rates()
     return rub.get("USD"), src
+
+
+def _usdt(value):
+    """1.234 -> «1.23 USDT»."""
+    return f"{float(value):.2f} USDT"
 
 
 def _payout_from(info):
@@ -280,34 +314,34 @@ def _profit_text(invoice_id, note=""):
         return "\n💰 Прибыль: не посчитал — нет цены закупки"
     if any(c.get("usd") is None for c in costs):
         return "\n💰 Прибыль: не посчитал — не узнал цену одной из покупок у поставщика"
-    cost_usd = sum(float(c["usd"]) for c in costs)
+    cost_usdt = sum(float(c["usd"]) for c in costs)
     rate, src = _usd_rub()
     if not rate:
-        return f"\n💰 Прибыль: не посчитал — нет курса доллара (закупка ${cost_usd:.2f})"
-    cost_rub = cost_usd * rate
+        return f"\n💰 Прибыль: не посчитал — нет курса USDT (закупка {_usdt(cost_usdt)})"
     payout, cur, kind = rec.get("payout"), _cur(rec.get("payout_cur") or "RUB"), rec.get("payout_kind") or "выплата"
     if payout is None and rec.get("paid_usd"):      # заказ начат до этой версии бота
         payout, cur, kind = float(rec["paid_usd"]), "USD", rec.get("paid_kind") or "выплата"
     if payout is None:
-        return f"\n💰 Прибыль: не посчитал — не знаю выплату GGSel (закупка ${cost_usd:.2f} ≈ {_rub(cost_rub)})"
+        return f"\n💰 Прибыль: не посчитал — не знаю выплату GGSel (закупка {_usdt(cost_usdt)})"
     payout = float(payout)
     if cur == "RUB":
-        payout_rub = payout
+        payout_usdt = payout / rate
     elif cur == "USD":
-        payout_rub = payout * rate
+        payout_usdt = payout
     else:
         per = _rub_rates()[0].get(cur)
         if not per:
-            return f"\n💰 Прибыль: не посчитал — нет курса {cur} (закупка ${cost_usd:.2f} ≈ {_rub(cost_rub)})"
-        payout_rub = payout * per
-    profit = payout_rub - cost_rub
-    share = f" ({profit / payout_rub * 100:+.0f}%)".replace("-", "−") if payout_rub > 0 else ""
+            return f"\n💰 Прибыль: не посчитал — нет курса {cur} (закупка {_usdt(cost_usdt)})"
+        payout_usdt = payout * per / rate
+    profit = payout_usdt - cost_usdt
+    share = f" ({profit / payout_usdt * 100:+.0f}%)".replace("-", "−") if payout_usdt > 0 else ""
     head = "💰 Чистая прибыль: +" if profit >= 0 else "🔻 Чистый убыток: −"
     fee = "" if kind == "выплата" else " (комиссия GGSel не вычтена)"
-    payout_text = _rub(payout_rub) if cur == "RUB" else f"{payout:g} {cur} ≈ {_rub(payout_rub)}"
-    return (f"\n{head}{_rub(abs(profit))}{share}{fee}\n"
-            f"{kind.capitalize()} {payout_text} − закупка ${cost_usd:.2f} ≈ {_rub(cost_rub)} "
-            f"(курс {rate:.2f}{' ' + src if src else ''}){note}")
+    payout_text = (f"{_rub(payout)} ≈ {_usdt(payout_usdt)}" if cur == "RUB"
+                   else _usdt(payout_usdt) if cur == "USD" else f"{payout:g} {cur} ≈ {_usdt(payout_usdt)}")
+    return (f"\n{head}{_usdt(abs(profit))}{share}{fee}\n"
+            f"{kind.capitalize()} {payout_text} − закупка {_usdt(cost_usdt)} "
+            f"(курс{' ' + src if src else ''} {rate:.2f} ₽ за USDT){note}")
 
 
 # ---------------------------------------------------------------- настройка
@@ -1717,6 +1751,10 @@ def _steam_paid_usd(info):
         return None, None
     cur = str((info or {}).get("currency_type") or "").upper()
     cur = {"RUR": "RUB", "WMR": "RUB", "WMZ": "USD", "WMK": "KZT", "WMU": "UAH"}.get(cur, cur)
+    if cur in ("RUB", "USD"):
+        rate = _usd_rub()[0] if cur == "RUB" else 1.0   # рубли — по курсу USDT на Rapira
+        if rate:
+            return paid / rate, kind
     try:
         rate = _steam_rates().get(cur)
     except Exception:
@@ -1815,17 +1853,17 @@ def _deliver_steam(invoice_id, product, info, resume=None):
         _notify(f"❗ Заказ {invoice_id}: {what} (${price:.2f}) — не смог узнать, сколько заплатил покупатель, "
                 f"поэтому не покупаю. Выдайте вручную.")
         return
-    margin = f"\nНаша {paid_kind} ≈ ${paid_usd:.2f}, прибыль ≈ ${paid_usd - price:.2f}"
+    margin = f"\nНаша {paid_kind} ≈ {paid_usd:.2f} USDT, прибыль ≈ {paid_usd - price:.2f} USDT"
     max_share = float(product.get("max_cost_share", 1.0))
     min_share = float(product.get("min_cost_share", 0.5))
     if price > paid_usd * max_share:
         _set_status(invoice_id, status="manual", error="себестоимость выше оплаты")
         _notify(f"❗ Заказ {invoice_id}: {what} стоит ${price:.2f} в EpinBy, а наша {paid_kind} "
-                f"≈ ${paid_usd:.2f}. Не покупаю (был бы минус) — проверьте валюту и сумму, выдайте вручную.")
+                f"≈ {paid_usd:.2f} USDT. Не покупаю (был бы минус) — проверьте валюту и сумму, выдайте вручную.")
         return
     if price < paid_usd * min_share:
         _set_status(invoice_id, status="manual", error="себестоимость подозрительно низкая")
-        _notify(f"❗ Заказ {invoice_id}: {what} стоит всего ${price:.2f}, а наша {paid_kind} ≈ ${paid_usd:.2f}. "
+        _notify(f"❗ Заказ {invoice_id}: {what} стоит всего ${price:.2f}, а наша {paid_kind} ≈ {paid_usd:.2f} USDT. "
                 f"Похоже, сумма или валюта прочитаны неверно (покупатель получил бы меньше, чем оплатил). "
                 f"Не покупаю — выдайте вручную.\nОпции: {_options(info or {}) or '—'}")
         return
@@ -2083,9 +2121,9 @@ def _deliver_single(invoice_id, product, info, resume=None):
     if paid_usd and price and price > paid_usd * share:
         _set_status(invoice_id, status="manual", error="себестоимость выше оплаты")
         _notify(f"❗ Заказ {invoice_id}: {title} — «{ep_name}» стоит ${price:.2f} в EpinBy, а наша {paid_kind} "
-                f"≈ ${paid_usd:.2f}. Не покупаю (был бы минус), выдайте вручную.")
+                f"≈ {paid_usd:.2f} USDT. Не покупаю (был бы минус), выдайте вручную.")
         return
-    margin = f"\nНаша {paid_kind} ≈ ${paid_usd:.2f}, прибыль ≈ ${paid_usd - price:.2f}" if paid_usd and price else ""
+    margin = f"\nНаша {paid_kind} ≈ {paid_usd:.2f} USDT, прибыль ≈ {paid_usd - price:.2f} USDT" if paid_usd and price else ""
 
     if dry:
         _set_status(invoice_id, status="dry_run")
@@ -3282,7 +3320,7 @@ def _deliver_voucher_main(invoice_id, product, info, resume=None):
     if cap is None and paid_usd and cost > paid_usd * share:
         _set_status(invoice_id, status="manual", error="себестоимость выше оплаты")
         _notify(f"❗ Заказ {invoice_id}: {title} {total} — коды стоят ${cost:.2f} в EpinBy, а наша {paid_kind} "
-                f"≈ ${paid_usd:.2f}. Не покупаю (был бы минус больше допустимого), выдайте вручную." + warned)
+                f"≈ {paid_usd:.2f} USDT. Не покупаю (был бы минус больше допустимого), выдайте вручную." + warned)
         return
 
     def margin_text(held, cost):
@@ -3290,9 +3328,9 @@ def _deliver_voucher_main(invoice_id, product, info, resume=None):
             return ""
         diff = paid_usd - cost
         note = " (коды из запаса оплачены раньше)" if held else ""
-        return (f"\nНаша {paid_kind} ≈ ${paid_usd:.2f}, " +
-                (f"прибыль ≈ ${diff:.2f}{note}" if diff >= 0
-                 else f"убыток ≈ ${-diff:.2f} (номинал {total} в минус намеренно)"))
+        return (f"\nНаша {paid_kind} ≈ {paid_usd:.2f} USDT, " +
+                (f"прибыль ≈ {diff:.2f} USDT{note}" if diff >= 0
+                 else f"убыток ≈ {-diff:.2f} USDT (номинал {total} в минус намеренно)"))
 
     if dry:
         _set_status(invoice_id, status="dry_run")
@@ -3717,7 +3755,7 @@ def _deliver_packetup(invoice_id, product, info, resume=None):
             _notify(f"❗ Автовыдача, заказ {invoice_id} ({title}): необычное количество ({qty}), выдайте вручную.")
             return
         paid_usd, paid_kind = _steam_paid_usd(info)
-    margin_of = lambda cost: f"\nНаша {paid_kind} ≈ ${paid_usd:.2f}, прибыль ≈ ${paid_usd - cost:.2f}" if paid_usd else ""
+    margin_of = lambda cost: f"\nНаша {paid_kind} ≈ {paid_usd:.2f} USDT, прибыль ≈ {paid_usd - cost:.2f} USDT" if paid_usd else ""
 
     # ключи уже куплены раньше, но покупателю не ушли — досылаем их, новые не покупаем
     if rec.get("pup_codes") and not rec.get("pup_codes_sent"):
@@ -3773,7 +3811,7 @@ def _deliver_packetup(invoice_id, product, info, resume=None):
     if paid_usd and cost > paid_usd * share:
         _set_status(invoice_id, status="manual", error="себестоимость выше оплаты")
         _notify(f"❗ Заказ {invoice_id}: {title} — {label} стоит ${cost:.2f} в PacketUP, а наша {paid_kind} "
-                f"≈ ${paid_usd:.2f}. Не покупаю (был бы минус), выдайте вручную.")
+                f"≈ {paid_usd:.2f} USDT. Не покупаю (был бы минус), выдайте вручную.")
         return
     if dry:
         _set_status(invoice_id, status="dry_run")

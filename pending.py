@@ -845,7 +845,8 @@ def _g2game_text(args):
     import autodelivery
     parts = args.split()
     if not parts:
-        return "Пример: /g2game petit_planet_un 812345678 — поля и серверы игры G2Bulk, поиск игрока по UID"
+        return ("Пример: /g2game petit_planet_un 812345678 — поля и серверы игры G2Bulk, поиск игрока по UID "
+                "(UID может быть и выдуманным: по ответам G2Bulk видно, какие названия серверов он понимает)")
     game, uid = parts[0], (parts[1] if len(parts) > 1 else None)
     lines = [f"🎮 G2Bulk: {game}"]
     try:
@@ -870,11 +871,10 @@ def _g2game_text(args):
             srv = list(g2bulk.servers(game))
         except Exception:
             srv = []
-        lines.append(f"Поиск игрока {uid}:")
+        lines.append(f"Поиск игрока {uid} (ответ G2Bulk как есть — по нему видно, какие названия серверов он понимает):")
         for s in [None] + (srv or cands):
-            valid, nick = g2bulk.check_player(game, uid, s)
-            mark = {True: "✅ найден", False: "❌ нет", None: "⚠️ не проверить"}[valid]
-            lines.append(f"• {s or 'без сервера'}: {mark}" + (f" ({nick})" if nick else ""))
+            code, raw = g2bulk.check_player_raw(game, uid, s)
+            lines.append(f"• {s or 'без сервера'}: [{code}] {str(raw)[:160]}")
     return "\n".join(lines)
 
 

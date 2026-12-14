@@ -160,6 +160,17 @@ def servers_raw(game):
         return e.http_status, e.message
 
 
+def check_player_raw(game, user_id, server_id=None):
+    """Для диагностики (/g2game): ответ G2Bulk на проверку игрока как есть. -> (код ответа или None, ответ)."""
+    body = {"game": game, "user_id": str(user_id)}
+    if server_id:
+        body["server_id"] = str(server_id)
+    try:
+        return 200, _request("POST", "/games/checkPlayerId", body, auth=False)
+    except G2Error as e:
+        return e.http_status, e.message
+
+
 def check_player(game, user_id, server_id=None):
     """-> (True/False/None, ник). None — проверить не удалось."""
     body = {"game": game, "user_id": str(user_id)}

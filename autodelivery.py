@@ -4409,10 +4409,15 @@ def _g2_group_report(name, cards):
         head += "; " + ", ".join(f"{i} {'✅' if i in names else '❌'}" for i in items)
     out, prices = [head], {q: v[1] for q, v in packs.items()}
     try:
-        if "serverid" in g2bulk.fields(game) and not any(p.get("server_option") for _g, p in cards):
-            out.append(f"  ❗ G2Bulk просит сервер, а в карточках {name} нет поля сервера")
-    except Exception:
-        pass
+        if "serverid" in g2bulk.fields(game):
+            if any(p.get("server_auto") for _g, p in cards):
+                srv = g2bulk.servers(game)
+                out.append(f"  сервер — по UID покупателя (G2Bulk ищет игрока на серверах: "
+                           f"{', '.join(srv.values()) or 'список пуст'})")
+            elif not any(p.get("server_option") for _g, p in cards):
+                out.append(f"  ❗ G2Bulk просит сервер, а в карточках {name} нет поля сервера")
+    except Exception as e:
+        out.append(f"  ⚠️ серверы G2Bulk не получены: {_hide(e)[:100]}")
     for gid, p in cards:
         for problem in _g2_card_problems(gid, p, prices, names):
             out.append(f"  ❗ {p.get('title', gid)} ({gid}): {problem}")
@@ -4524,6 +4529,45 @@ def _g2_plan_named(product, chosen):
     raise _Manual(f"вариант «{chosen.strip()}» не найден в каталоге G2Bulk")
 
 
+_SERVER_WORDS = {"америк": "america", "европ": "europe", "ази": "asia", "тайван": "tw", "гонконг": "hk", "макао": "mo"}
+
+
+def _g2_server_for(product, player_id, chosen=None):
+    """server_auto: сервер для G2Bulk — из поля карточки (если есть) или по UID: тот сервер, где G2Bulk находит
+    игрока с таким ID. -> значение server_id или None (игре сервер не нужен)."""
+    game = product["game"]
+    try:
+        servers = g2bulk.servers(game)
+    except Exception as e:
+        raise _Manual(f"список серверов G2Bulk не получен: {_hide(e)[:120]}")
+    if not servers:
+        return None
+    text = _clean(chosen) if chosen else ""
+    if text:
+        for ru, en in _SERVER_WORDS.items():
+            text = text.replace(ru, en)
+        hit = [k for k, name in servers.items() if _clean(k) in text or _clean(name) in text or text in _clean(name)]
+        if len(hit) == 1:
+            return hit[0]
+    found, unsure = [], []
+    for key in servers:
+        valid, nick = g2bulk.check_player(game, player_id, key)
+        if valid:
+            found.append((key, nick))
+        elif valid is None:
+            unsure.append(key)
+    if len(found) == 1:
+        return found[0][0]
+    names = ", ".join(servers.values())
+    if len(found) > 1:
+        raise _Manual(f"игрок {player_id} есть на нескольких серверах G2Bulk: "
+                      + ", ".join(f"{servers[k]} ({n or 'без ника'})" for k, n in found) + " — уточните у покупателя")
+    if unsure:
+        raise _Manual(f"G2Bulk не смог проверить, на каком сервере игрок {player_id} (серверы: {names}) — "
+                      f"уточните у покупателя")
+    raise _Manual(f"G2Bulk не нашёл игрока {player_id} ни на одном сервере ({names}) — проверьте UID")
+
+
 def _g2_qty(info):
     """Сколько штук купил покупатель (поле количества GGSel), не меньше 1."""
     try:
@@ -4605,11 +4649,13 @@ def _deliver_g2bulk(invoice_id, product, info, resume=None):
     chosen = "" if fixed or item_key == "quantity" or not item_key else _find_option(options, item_key)
     player_id = _parse_g2_id(product, _find_option(options, product["id_option"]))
     server_id = None
-    if product.get("server_option"):
+    if product.get("server_option") and not product.get("server_auto"):
         server_id = parse_player_id(_find_option(options, product["server_option"]))
     try:
-        if not player_id or (product.get("server_option") and not server_id):
+        if not player_id or (product.get("server_option") and not product.get("server_auto") and not server_id):
             raise _Manual("не нашёл ID игрока" + (" или сервер" if product.get("server_option") else ""))
+        if product.get("server_auto"):
+            server_id = _g2_server_for(product, player_id, _find_option(options, product.get("server_option") or ""))
         named = _g2_named_item(product, chosen) if chosen else None
         if fixed:
             plan, what = _g2_plan_fixed(product, info)

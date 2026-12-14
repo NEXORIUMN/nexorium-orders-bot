@@ -100,6 +100,26 @@ def fields(game):
     return (data.get("info") or {}).get("fields") or []
 
 
+_servers_cache = {}   # game -> (время, {значение server_id: название})
+
+
+def servers(game):
+    """Серверы игры: {значение для server_id: название}. {} — игра без серверов."""
+    hit = _servers_cache.get(game)
+    if hit and time.time() - hit[0] < 3600:
+        return hit[1]
+    try:
+        data = _request("POST", "/games/servers", {"game": game}, auth=False)
+    except G2Error as e:
+        if e.http_status == 403:          # «Game does not requires any servers»
+            _servers_cache[game] = (time.time(), {})
+            return {}
+        raise
+    result = {str(k): str(v) for k, v in (data.get("servers") or {}).items()}
+    _servers_cache[game] = (time.time(), result)
+    return result
+
+
 def check_player(game, user_id, server_id=None):
     """-> (True/False/None, ник). None — проверить не удалось."""
     body = {"game": game, "user_id": str(user_id)}

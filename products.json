@@ -908,7 +908,7 @@
       "howto": "Как активировать:\n▪️ Откройте в браузере roblox.com/redeem (с телефона тоже через браузер — в приложении коды не активируются).\n▪️ Войдите в свой аккаунт Roblox → введите код → «Redeem» (Активировать).\n▪️ Если код на сумму в долларах — на аккаунте появится Roblox Credit: его можно потратить на Robux или Premium (Get Robux → выбрать пакет → оплатить Roblox Credit).\n\n❗ Важно:\n• Если кодов несколько — активируйте все по очереди.\n• Если код не активируется — напишите сюда в чат, менеджер поможет. Пожалуйста, не открывайте спор."
     },
     "_petit_planet_help": {
-      "_comment": "Petit Planet через G2Bulk (игра petit_planet_un, пакеты 60/300/980/1980/3280/6480 и «Planet Nurturing Pass»), пополнение по UID. Номинал выдаётся ровно тем же пакетом (exact_packs): бонусы игры зависят от пакета, поэтому 6480 не собирается из мелких. Карточки на один номинал — fixed_amount (× количество в заказе), пропуск — fixed_item, общая карточка — номинал из поля «желаемый товар». Режим тест/боевой — общий для G2Bulk (G2BULK_DRY_RUN)."
+      "_comment": "Petit Planet через G2Bulk (игра petit_planet_un, пакеты 60/300/980/1980/3280/6480 и «Planet Nurturing Pass»), пополнение по UID. Номинал выдаётся ровно тем же пакетом (exact_packs): бонусы игры зависят от пакета, поэтому 6480 не собирается из мелких. Карточки на один номинал — fixed_amount (× количество в заказе), пропуск — fixed_item, общая карточка — номинал из поля «желаемый товар». Режим тест/боевой — общий для G2Bulk (G2BULK_DRY_RUN). Сервер G2Bulk (обязателен для этой игры): из поля «сервер» карточки, если оно есть, иначе бот сам находит сервер, где G2Bulk видит игрока с таким UID (server_auto)."
     },
     "105641825": {
       "title": "Petit Planet астроники",
@@ -922,7 +922,9 @@
       "named_items": {
         "пропуск|планетян|pass|nurturing": "Planet Nurturing Pass"
       },
-      "exact_packs": true
+      "exact_packs": true,
+      "server_auto": true,
+      "server_option": "сервер|server|регион"
     },
     "105641863": {
       "title": "Petit Planet 60 астроников",
@@ -933,7 +935,9 @@
       "unit_title": "астроников",
       "id_option": "uid|id|айди|юид",
       "fixed_amount": 60,
-      "exact_packs": true
+      "exact_packs": true,
+      "server_auto": true,
+      "server_option": "сервер|server|регион"
     },
     "105641874": {
       "title": "Petit Planet 300 астроников",
@@ -944,7 +948,9 @@
       "unit_title": "астроников",
       "id_option": "uid|id|айди|юид",
       "fixed_amount": 300,
-      "exact_packs": true
+      "exact_packs": true,
+      "server_auto": true,
+      "server_option": "сервер|server|регион"
     },
     "105641879": {
       "title": "Petit Planet 980 астроников",
@@ -955,7 +961,9 @@
       "unit_title": "астроников",
       "id_option": "uid|id|айди|юид",
       "fixed_amount": 980,
-      "exact_packs": true
+      "exact_packs": true,
+      "server_auto": true,
+      "server_option": "сервер|server|регион"
     },
     "105641951": {
       "title": "Petit Planet 1980 астроников",
@@ -966,7 +974,9 @@
       "unit_title": "астроников",
       "id_option": "uid|id|айди|юид",
       "fixed_amount": 1980,
-      "exact_packs": true
+      "exact_packs": true,
+      "server_auto": true,
+      "server_option": "сервер|server|регион"
     },
     "105641969": {
       "title": "Petit Planet 3280 астроников",
@@ -977,7 +987,9 @@
       "unit_title": "астроников",
       "id_option": "uid|id|айди|юид",
       "fixed_amount": 3280,
-      "exact_packs": true
+      "exact_packs": true,
+      "server_auto": true,
+      "server_option": "сервер|server|регион"
     },
     "105641978": {
       "title": "Petit Planet 6480 астроников",
@@ -988,7 +1000,9 @@
       "unit_title": "астроников",
       "id_option": "uid|id|айди|юид",
       "fixed_amount": 6480,
-      "exact_packs": true
+      "exact_packs": true,
+      "server_auto": true,
+      "server_option": "сервер|server|регион"
     },
     "105641990": {
       "title": "Petit Planet Пропуск планетянина",
@@ -998,7 +1012,9 @@
       "unit": "",
       "id_option": "uid|id|айди|юид",
       "mode": "catalogue",
-      "fixed_item": "Planet Nurturing Pass"
+      "fixed_item": "Planet Nurturing Pass",
+      "server_auto": true,
+      "server_option": "сервер|server|регион"
     }
   }
 }

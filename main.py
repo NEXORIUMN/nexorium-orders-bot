@@ -38,6 +38,7 @@ import os
 import sys
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 
 import requests
 
@@ -170,6 +171,40 @@ def money(value, currency):
     sign = {"RUB": "₽", "RUR": "₽", "WMR": "₽", "USD": "$", "WMZ": "$",
             "EUR": "€", "WME": "€"}.get(str(currency or "").upper(), str(currency or ""))
     return f"{value} {sign}".strip()
+
+
+MSK = timezone(timedelta(hours=3))
+MSG_WELCOME_MANUAL = (
+    "Здравствуйте! Спасибо за покупку 🙌\n"
+    "Ваш заказ принят, его выполнит менеджер вручную.\n\n"
+    "🕘 Мы работаем ежедневно с {start}:00 до {end}:00 по МСК.\n"
+    "{now}\n\n"
+    "Если появятся вопросы — пишите сюда, в чат заказа."
+)
+NOW_WORKING = "Сейчас рабочее время — менеджер скоро возьмётся за ваш заказ."
+NOW_CLOSED = "Сейчас нерабочее время — выполним заказ утром, после {start}:00 по МСК."
+
+
+def welcome_text(now=None):
+    """Приветствие для заказа, который выполняется вручную: график работы (products.json → manual_welcome)."""
+    cfg = ((getattr(autodelivery, "_config", None) or {}).get("manual_welcome") or {})
+    if cfg.get("enabled", True) is False:
+        return None
+    start, end = int(cfg.get("from", 9)), int(cfg.get("to", 23))
+    hour = (now or datetime.now(MSK)).hour
+    state = NOW_WORKING if start <= hour < end else NOW_CLOSED.format(start=start)
+    return (cfg.get("text") or MSG_WELCOME_MANUAL).format(start=start, end=end, now=state)
+
+
+def welcome_manual(invoice_id):
+    """Заказ не взяла автовыдача — сразу написать покупателю, что заказ принят, и график работы."""
+    try:
+        text = welcome_text()
+        if text:
+            send_chat(invoice_id, text)
+            print("Приветствие отправлено, заказ", invoice_id)
+    except Exception as e:
+        print("Приветствие не отправилось, заказ", invoice_id, hide(e)[:200])
 
 
 def send_chat(invoice_id, text):
@@ -450,10 +485,14 @@ def main():
                 seen.append(sale_id(sale))
                 save_seen(seen)
                 print("Отправлен заказ", sale_id(sale))
+                handled = False
                 if info is not None:
                     pid = sale_product_id(sale) or str(info.get("item_id") or info.get("id_goods") or "")
-                    if autodelivery.start(sale, info, sale_id(sale), pid):
+                    handled = autodelivery.start(sale, info, sale_id(sale), pid)
+                    if handled:
                         print("Автовыдача: заказ", sale_id(sale), "взят в работу")
+                if not handled:
+                    welcome_manual(sale_id(sale))
             time.sleep(CHECK_EVERY)
         except Exception as e:
             errors += 1

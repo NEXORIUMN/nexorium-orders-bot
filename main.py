@@ -187,11 +187,13 @@ NOW_CLOSED = "Сейчас нерабочее время — выполним з
 
 def welcome_text(now=None, product_id=None):
     """Приветствие для заказа, который выполняется вручную: график работы (products.json → manual_welcome).
-    Для отдельных карточек — свой текст: manual_welcome.by_product["номер карточки"].text."""
+    Для отдельных карточек — свой текст: manual_welcome.custom [{"cards": [...], "text": ...}]."""
     cfg = ((getattr(autodelivery, "_config", None) or {}).get("manual_welcome") or {})
     if cfg.get("enabled", True) is False:
         return None
-    own = (cfg.get("by_product") or {}).get(str(product_id or "")) or {}
+    pid = str(product_id or "")
+    own = (cfg.get("by_product") or {}).get(pid) or next(
+        (c for c in cfg.get("custom") or [] if pid and pid in [str(x) for x in c.get("cards") or []]), {})
     if own.get("enabled", True) is False:
         return None
     start, end = int(cfg.get("from", 9)), int(cfg.get("to", 23))

@@ -49,6 +49,10 @@ FRAGMENT_COOKIES, TONCENTER_API_KEY. Пока они не заданы, звёз
 Коды EpinBy (kind "epinby_voucher", например PSN Турция): бот берёт номинал из опций заказа
 («500 TL»), покупает код (или несколько, если сумму нужно сложить из номиналов) и отправляет
 его покупателю в чат GGSel с инструкцией. Если код не пришёл через API — в группу, выдать вручную.
+MZR Games (см. mzr.py) — второй поставщик PUBG UC и наборов: EpinBy -> MZR -> G2Bulk.
+    MZR_API_KEY     - ключ из бота MZR Games; без него MZR пропускается
+    MZR_DRY_RUN     - "1" (по умолчанию): MZR пропускается, в группе только отчёт о каталоге; "0": боевой
+    MZR_LOW_BALANCE - порог баланса MZR для напоминания (по умолчанию 20)
     PUP_DRY_RUN     - ключи PacketUP HUB (kind "packetup_code", Fortnite Crew): по умолчанию как dry_run_default
                       (сейчас "0", боевой); "1" — тест, ничего не покупается.
     VOUCHER_DRY_RUN - по умолчанию как dry_run_default в products.json (сейчас "0", боевой); "1": тест — в группу
@@ -66,6 +70,7 @@ import requests
 
 import fragment_stars
 import g2bulk
+import mzr
 import packetup
 import byprice
 
@@ -83,6 +88,9 @@ LOW_BALANCE = float(os.getenv("LOW_BALANCE", "20") or 20)  # предупреж�
 G2_DRY_RUN = DRY_RUN or os.getenv("G2BULK_DRY_RUN", "1").strip().lower() not in ("0", "off", "false", "no")
 # Запасной поставщик для PUBG UC: если EpinBy пакет точно не выдал — покупаем его в G2Bulk
 G2_UC_FALLBACK = os.getenv("G2BULK_UC_FALLBACK", "on").strip().lower() not in ("0", "off", "false", "no")
+# MZR Games — второй поставщик для PUBG UC и наборов (между EpinBy и G2Bulk)
+MZR_DRY_RUN = DRY_RUN or os.getenv("MZR_DRY_RUN", "1").strip().lower() not in ("0", "off", "false", "no")
+MZR_LOW_BALANCE = float(os.getenv("MZR_LOW_BALANCE", "20") or 20)
 G2_PUBG_GAME = os.getenv("G2BULK_PUBG_GAME", "").strip()   # код игры в G2Bulk; пусто — найти самому
 BUYER_ERROR_MESSAGES = os.getenv("BUYER_ERROR_MESSAGES", "off").strip().lower() in ("on", "1", "true", "yes")
 # новые товары EpinBy (наборы, Prime, Elite Pass): отдельный тестовый режим
@@ -413,6 +421,12 @@ def _startup_announce(notify):
     if report:
         text += "\n\n" + report
     try:
+        report = _mzr_startup_report()
+    except Exception as e:
+        report = f"⚠️ MZR: проверка не удалась ({_hide(e)[:120]})"
+    if report:
+        text += "\n\n" + report
+    try:
         report = _voucher_startup_report()
     except Exception as e:
         report = f"⚠️ Коды EpinBy: проверка не удалась ({_hide(e)[:120]})"
@@ -461,7 +475,7 @@ def is_on():
 def _hide(text):
     fn = _hooks.get("hide")
     text = str(text)
-    for secret in (EPINBY_KEY, g2bulk.KEY, *fragment_stars.secrets(), *packetup.secrets(), byprice.TOKEN):
+    for secret in (EPINBY_KEY, g2bulk.KEY, *mzr.secrets(), *fragment_stars.secrets(), *packetup.secrets(), byprice.TOKEN):
         if secret:
             text = text.replace(secret, "***")
     return fn(text) if fn else text
@@ -754,7 +768,7 @@ def _deliver(invoice_id, product, info, resume=None):
 
     _set_status(invoice_id, status="in_progress")
     done, failed = [], []
-    via_g2 = []
+    via_g2, via_mzr = [], []
     for idx, size in enumerate(plan):
         # каждый пакет отдельно: если один не прошёл, остальные всё равно выдаём
         ok, err, via = _buy_uc_part(invoice_id, idx, size, _config["uc_packs"][str(size)]["ids"], player_id)
@@ -762,6 +776,8 @@ def _deliver(invoice_id, product, info, resume=None):
             done.append((f"{size} UC", via))
             if via == "G2Bulk":
                 via_g2.append(size)
+            if via == "MZR":
+                via_mzr.append(size)
         else:
             failed.append((f"{size} UC", err))
     if failed:
@@ -769,15 +785,18 @@ def _deliver(invoice_id, product, info, resume=None):
                     done=[w for w, _ in done])
         _send_error_chat(invoice_id, MSG_MANUAL)
         _notify(_partial_report(invoice_id, "", who, f"{amount} UC" if amount else "", done, failed)
-                + _balance_line() + (_g2_balance_line() if via_g2 or any("G2Bulk" in e for _, e in failed) else ""))
+                + _balance_line() + (_mzr_balance_line() if via_mzr or any("MZR" in e for _, e in failed) else "")
+                + (_g2_balance_line() if via_g2 or any("G2Bulk" in e for _, e in failed) else ""))
         return
     done = [int(w.split()[0]) for w, _ in done]
 
     _set_status(invoice_id, status="done", done=done)
     _send_chat(invoice_id, MSG_DONE)
-    g2_note = f"\n🔁 Через G2Bulk: {' + '.join(map(str, via_g2))} UC" if via_g2 else ""
+    g2_note = (f"\n🔁 Через MZR: {' + '.join(map(str, via_mzr))} UC" if via_mzr else "") + \
+              (f"\n🔁 Через G2Bulk: {' + '.join(map(str, via_g2))} UC" if via_g2 else "")
     _notify(f"✅ Заказ {invoice_id} выдан автоматически: {amount} UC ({plan_text}) → {who}."
-            + g2_note + _profit_line(invoice_id) + _balance_line() + (_g2_balance_line() if via_g2 else ""))
+            + g2_note + _profit_line(invoice_id) + _balance_line()
+            + (_mzr_balance_line() if via_mzr else "") + (_g2_balance_line() if via_g2 else ""))
 
 
 def _uc_parts(invoice_id):
@@ -832,44 +851,261 @@ def _ep_human(err, definitive):
     return "EpinBy: " + "; ".join(dict.fromkeys(parts))
 
 
-def _buy_with_fallback(invoice_id, idx, label, ids, player_id, g2_buy):
+def _buy_with_fallback(invoice_id, idx, label, ids, player_id, g2_buy, mzr_buy=None):
     """
-    Одна часть заказа: сначала EpinBy (основной и запасные товары), а если EpinBy её
-    ТОЧНО не выдал — G2Bulk (g2_buy() -> (успех, ошибка)). -> (успех, ошибка, у кого)
+    Одна часть заказа: EpinBy (основной и запасные товары) -> MZR (если mzr_buy) -> G2Bulk.
+    К следующему поставщику идём, только если предыдущий часть ТОЧНО не выдал.
+    -> (успех, ошибка, у кого)
 
     Защита от дублей:
-      * в G2Bulk идём только при «точно не выдано» (отказ или FAILED по всем товарам EpinBy);
-        обрыв связи или долгое выполнение — ручная выдача, G2Bulk не трогаем;
-      * перед G2Bulk часть помечается в состоянии ("g2"), поэтому после перезапуска бота
-        EpinBy по этой части больше не вызывается;
-      * в G2Bulk покупка подписана номером заказа и части, повтор находит прежний заказ.
+      * переход дальше — только при «точно не выдано» (отказ или FAILED/CANCELED);
+        обрыв связи или долгое выполнение — ручная выдача, следующих поставщиков не трогаем;
+      * перед переходом часть помечается в состоянии ("mzr", "g2"), поэтому после перезапуска
+        бота предыдущий поставщик по этой части больше не вызывается;
+      * в MZR и G2Bulk покупка подписана номером заказа и части, повтор находит прежний заказ.
     """
     mark = _uc_parts(invoice_id).get(str(idx))
     if mark == "ep_done":
         return True, None, "EpinBy"
+    if mark == "mzr_done":
+        return True, None, "MZR"
     if mark == "g2_done":
         return True, None, "G2Bulk"
-    if mark != "g2":
+    rec_err = lambda key: (_get_record(invoice_id) or {}).get(f"{key}_{idx}")
+    use_mzr = mzr_buy is not None and mzr.configured()
+    if mark not in ("mzr", "g2"):
         ok, _, err, definitive = _buy_ids_ex(invoice_id, idx, label, ids, player_id)
         if ok:
             _set_uc_part(invoice_id, idx, "ep_done")
             return True, None, "EpinBy"
         ep_err = _ep_human(err, definitive)
-        if not definitive or g2_buy is None:
+        if not definitive:
             return False, ep_err, None
-        if not (G2_UC_FALLBACK and g2bulk.KEY):
-            return False, ep_err, None
-        if G2_DRY_RUN:
-            return False, ep_err + "\nG2Bulk: не пробовал (тестовый режим G2BULK_DRY_RUN=1)", None
-        _set_uc_part(invoice_id, idx, "g2")      # дальше — только G2Bulk, EpinBy больше не трогаем
         _set_status(invoice_id, **{f"ep_err_{idx}": ep_err})
-        _notify(f"ℹ️ Заказ {invoice_id}: {label} — в EpinBy не прошло, беру в G2Bulk.\n{ep_err}")
+        if use_mzr and not MZR_DRY_RUN:
+            _set_uc_part(invoice_id, idx, "mzr")    # дальше — MZR, EpinBy больше не трогаем
+            _notify(f"ℹ️ Заказ {invoice_id}: {label} — в EpinBy не прошло, беру в MZR.\n{ep_err}")
+            mark = "mzr"
+        elif use_mzr:
+            _set_status(invoice_id, **{f"mzr_err_{idx}": "не пробовал (тестовый режим MZR_DRY_RUN=1)"})
+    if mark == "mzr":
+        ok, err, definitive = mzr_buy()
+        if ok:
+            _set_uc_part(invoice_id, idx, "mzr_done")
+            return True, None, "MZR"
+        _set_status(invoice_id, **{f"mzr_err_{idx}": err})
+        head = f"{rec_err('ep_err') or 'EpinBy: не выдал'}\nMZR: {err}"
+        if not definitive:
+            return False, head, None
+    if mark != "g2":
+        head = rec_err("ep_err") or "EpinBy: не выдал"
+        if rec_err("mzr_err"):
+            head += f"\nMZR: {rec_err('mzr_err')}"
+        if g2_buy is None or not (G2_UC_FALLBACK and g2bulk.KEY):
+            return False, head, None
+        if G2_DRY_RUN:
+            return False, head + "\nG2Bulk: не пробовал (тестовый режим G2BULK_DRY_RUN=1)", None
+        _set_uc_part(invoice_id, idx, "g2")      # дальше — только G2Bulk
+        where = "в EpinBy и MZR" if rec_err("mzr_err") and "не пробовал" not in rec_err("mzr_err") else "в EpinBy"
+        _notify(f"ℹ️ Заказ {invoice_id}: {label} — {where} не прошло, беру в G2Bulk.\n{head}")
     ok, err = g2_buy()
     if ok:
         _set_uc_part(invoice_id, idx, "g2_done")
         return True, None, "G2Bulk"
-    ep_err = (_get_record(invoice_id) or {}).get(f"ep_err_{idx}") or "EpinBy: не выдал"
-    return False, f"{ep_err}\nG2Bulk: {err}", None
+    head = rec_err("ep_err") or "EpinBy: не выдал"
+    if rec_err("mzr_err"):
+        head += f"\nMZR: {rec_err('mzr_err')}"
+    return False, f"{head}\nG2Bulk: {err}", None
+
+
+# ---------------------------------------------------------------- MZR Games
+
+def _mzr_buy_one(invoice_id, slot, kind, offer, player_id):
+    """
+    Одна покупка в MZR. -> (успех, ошибка, точно_не_выдано)
+    Подпись comment = номер заказа + слот: после перезапуска заказ находится по ней,
+    второй раз не покупаем. Если исход неясен — только ручная проверка.
+    """
+    name = str(offer.get("title") or offer.get("id"))
+    comment = f"ggsel-{invoice_id}-{slot}"[:50]
+    parts = dict((_get_record(invoice_id) or {}).get("mzr_parts") or {})
+    part = parts.get(str(slot)) or {}
+    oid = part.get("order_id")
+    status, text = "PROCESSING", ""
+
+    if not oid and part.get("attempted"):
+        try:
+            found = mzr.find_order(comment)
+        except mzr.MzrError as e:
+            return False, f"{name}: не смог проверить историю MZR ({_hide(e.message)[:120]}), проверьте вручную (подпись {comment})", False
+        if not found:
+            return False, f"{name}: покупка в MZR прервалась, заказа с подписью {comment} нет — проверьте в MZR", False
+        oid = found.get("id")
+
+    if not oid:
+        parts[str(slot)] = {"attempted": True, "ts": time.time()}
+        _set_status(invoice_id, mzr_parts=parts)
+        try:
+            if kind == "pubgMobile":
+                oid, status, text = mzr.buy_uc(offer["id"], player_id, comment)
+            else:
+                oid, status, text = mzr.buy_topup(kind, offer["id"], player_id, comment)
+        except mzr.MzrError as e:
+            if e.definitive:
+                parts[str(slot)] = {}
+                _set_status(invoice_id, mzr_parts=parts)
+                if e.no_money:
+                    _notify("💸 На балансе MZR не хватает денег! Пополните баланс.")
+                    return False, "мало денег на балансе MZR", True
+                return False, f"{name}: {_hide(e.message)[:200]}", True
+            # исход неизвестен: ищем заказ по подписи
+            for _ in range(6):
+                time.sleep(10)
+                try:
+                    found = mzr.find_order(comment)
+                except mzr.MzrError:
+                    found = None
+                if found:
+                    oid, status = found.get("id"), str(found.get("status") or "PROCESSING").upper()
+                    break
+            if not oid:
+                return False, (f"{name}: MZR не ответил ({_hide(e.message)[:100]}) — возможно, уже выдано, "
+                               f"проверьте в MZR (подпись {comment})"), False
+        parts[str(slot)] = {"attempted": True, "ts": part.get("ts") or time.time(), "order_id": oid}
+        _set_status(invoice_id, mzr_parts=parts)
+        if status in EP_FAILED:
+            return False, f"{name} (MZR #{oid}): не выдано{f' — {text}' if text else ''}, деньги вернулись на баланс MZR", True
+
+    if status not in EP_DONE:
+        status = _poll(lambda: mzr.get_order(oid).get("status"), EP_DONE | EP_FAILED, f"MZR #{oid}",
+                       notice=lambda m: _notify(
+                           f"⏳ Заказ {invoice_id}: {name} — MZR выполняет уже {m} мин, жду ответа. "
+                           f"Вручную не выдавайте, чтобы не было дубля."))
+    if status in EP_DONE:
+        price = offer.get("unit_price")
+        try:
+            price = float(mzr.get_order(oid).get("total_price") or price)
+        except Exception:
+            pass
+        _cost_add(invoice_id, f"mzr:{slot}", price, "MZR")
+        print(f"Заказ {invoice_id}: {name} выдано (MZR #{oid})")
+        return True, None, False
+    if status in EP_FAILED:
+        return False, f"{name} (MZR #{oid}): статус {status}, деньги вернулись на баланс MZR", True
+    return False, f"{name} (MZR #{oid}): долго выполняется — возможно, уже выдано, проверьте в MZR", False
+
+
+def _mzr_uc_packs():
+    """Пакеты UC в MZR (PUBG Mobile): {количество: оффер}, самый дешёвый из доступных."""
+    packs = {}
+    for it in mzr.pubg_offers():
+        qty = mzr.uc_amount(it.get("title"))
+        if not qty or it.get("unit_price") is None:
+            continue
+        if it.get("stock") is not None and int(it.get("stock") or 0) <= 0:
+            continue
+        if qty not in packs or float(it["unit_price"]) < float(packs[qty]["unit_price"]):
+            packs[qty] = it
+    return packs
+
+
+def _mzr_uc_buy(invoice_id, idx, size, player_id):
+    """size UC в MZR (одним пакетом или сборкой). -> (успех, ошибка, точно_не_выдано)"""
+    try:
+        packs = _mzr_uc_packs()
+    except mzr.MzrError as e:
+        return False, f"каталог не получен ({_hide(e.message)[:120]})", True   # ничего не куплено
+    sizes = g2bulk.split(int(size), {q: float(o["unit_price"]) for q, o in packs.items()})
+    if not sizes:
+        return False, (f"нет пакета {size} UC, собрать тоже нельзя "
+                       f"(в MZR есть: {', '.join(map(str, sorted(packs))) or 'ничего'})"), True
+    given = []
+    for j, q in enumerate(sizes):
+        ok, err, definitive = _mzr_buy_one(invoice_id, f"uc{idx}-{j}", "pubgMobile", packs[q], player_id)
+        if not ok:
+            if given:
+                # часть уже выдана — у G2Bulk брать нельзя, иначе будет перебор
+                return False, err + f" (из этого пакета в MZR уже выдано: {' + '.join(map(str, given))} UC)", False
+            return False, err, definitive
+        given.append(q)
+    return True, None, False
+
+
+def _mzr_named_offer(names):
+    """Набор / Prime / Elite Pass в MZR (PUBG Web Purchase или PUBG в прочих играх): ровно один по словам."""
+    pools = [("pubgWeb", mzr.web_offers())]
+    try:
+        pools.append(("recharge", [o for o in mzr.recharge_offers() if "pubg" in str(o.get("title")).lower()]))
+    except mzr.MzrError:
+        pass
+    for want in names:
+        if not want:
+            continue
+        w = _g2_words(want)
+        if not (w - {"pas", "pack"}):
+            continue
+        hits = [(kind, o) for kind, items in pools for o in items
+                if not mzr.uc_amount(o.get("title")) and _g2_words(o.get("title")) == w]
+        if len(hits) == 1:
+            return hits[0]
+    return None, None
+
+
+def _mzr_part_buy(invoice_id, idx, part, player_id):
+    """Часть заказа наборов PUBG в MZR. -> (успех, ошибка, точно_не_выдано)"""
+    try:
+        kind, offer = _mzr_named_offer([part["label"], part.get("want")])
+    except mzr.MzrError as e:
+        return False, f"каталог не получен ({_hide(e.message)[:120]})", True   # ничего не куплено
+    if not offer:
+        return False, f"«{part.get('want') or part['label']}» нет в каталоге MZR (или подходит не один товар)", True
+    return _mzr_buy_one(invoice_id, f"p{idx}", kind, offer, player_id)
+
+
+def _mzr_balance_line():
+    try:
+        bal = mzr.balance()
+    except Exception as e:
+        print("Баланс MZR не получен:", _hide(e)[:150])
+        return "\n💰 Баланс MZR: не удалось получить"
+    line = f"\n💰 Баланс MZR: ${bal:.2f}"
+    if bal < MZR_LOW_BALANCE:
+        line += f"\n⚠️ Баланс MZR ниже ${MZR_LOW_BALANCE:.0f} — пора пополнить!"
+    return line
+
+
+def _mzr_startup_report():
+    if not mzr.KEY:
+        return ""
+    head = mzr.status_line()
+    if not mzr.configured():
+        return head
+    mode = " (тест: MZR_DRY_RUN=1, не покупает)" if MZR_DRY_RUN else ""
+    lines = [f"🔁 MZR — второй поставщик UC и наборов PUBG{mode}. {head}"]
+    try:
+        packs = _mzr_uc_packs()
+        miss = [k for k in _config.get("uc_packs", {}) if not k.startswith("_")
+                and not g2bulk.split(int(k), {q: float(o["unit_price"]) for q, o in packs.items()})]
+        lines.append("UC в MZR: " + (", ".join(f"{q} (${float(o['unit_price']):.2f})" for q, o in sorted(packs.items()))
+                                     or "❗ пакетов нет")
+                     + (f"\n❗ нельзя собрать в MZR: {', '.join(miss)}" if miss else ""))
+    except Exception as e:
+        lines.append(f"⚠️ UC в MZR: каталог не получен ({_hide(e)[:120]})")
+    names = []
+    for v in _config.get("ggsel_products", {}).values():
+        if isinstance(v, dict) and (v.get("g2_fallback") or {}).get("match") == "pubg mobile":
+            names += [n for n in v.get("check_names", []) if n not in names]
+    if names:
+        try:
+            found, missing = [], []
+            for n in names:
+                kind, o = _mzr_named_offer([n])
+                (found if o else missing).append(f"{n} → {o.get('title')}" if o else n)
+            lines.append(f"Наборы в MZR: найдено {len(found)} из {len(names)}"
+                         + (f"\n❗ нет в MZR: {', '.join(missing)}" if missing else ""))
+        except Exception as e:
+            lines.append(f"⚠️ Наборы в MZR: каталог не получен ({_hide(e)[:120]})")
+    return "\n".join(lines)
 
 
 def _partial_report(invoice_id, title, who, ordered, done, failed):
@@ -1070,7 +1306,8 @@ def _buy_uc_part(invoice_id, idx, size, ids, player_id):
     """
     ids = _part_ids(invoice_id, idx, ids, lambda: _uc_alternatives(size, ids))
     return _buy_with_fallback(invoice_id, idx, f"{size} UC", ids, player_id,
-                              lambda: _g2_uc_buy(invoice_id, idx, size, player_id))
+                              lambda: _g2_uc_buy(invoice_id, idx, size, player_id),
+                              lambda: _mzr_uc_buy(invoice_id, idx, size, player_id))
 
 
 def _g2_pubg_game(fresh=False):
@@ -5733,27 +5970,33 @@ def _deliver_mix(invoice_id, product, info, resume=None):
         if part.get("uc"):
             ok, err, via = _buy_uc_part(invoice_id, idx, part["uc"], part["ids"], player_id)
         elif rule:
+            pubg = rule.get("match") == "pubg mobile" and not part.get("amount")
             ok, err, via = _buy_with_fallback(
                 invoice_id, idx, part["label"], _part_ids(invoice_id, idx, part["ids"]), player_id,
-                lambda part=part, idx=idx: _g2_part_buy(invoice_id, idx, part, rule, player_id))
+                lambda part=part, idx=idx: _g2_part_buy(invoice_id, idx, part, rule, player_id),
+                (lambda part=part, idx=idx: _mzr_part_buy(invoice_id, idx, part, player_id)) if pubg else None)
         else:
             ok, _, err, definitive = _buy_ids_ex(invoice_id, idx, part["label"], part["ids"], player_id)
             err = None if ok else _ep_human(err, definitive)
             via = "EpinBy" if ok else None
         if ok:
-            done.append(part["label"] + (" (G2Bulk)" if via == "G2Bulk" else ""))
+            done.append(part["label"] + (f" ({via})" if via in ("G2Bulk", "MZR") else ""))
             got.append((part["label"], via or "EpinBy"))
         else:
             failed.append((part["label"], err))
     if failed:
         _set_status(invoice_id, status="manual", error="; ".join(f"{w}: {e}" for w, e in failed), done=done)
         _notify(_partial_report(invoice_id, title, who, plan_text, got, failed)
-                + _balance_line() + (_g2_balance_line() if any(v == "G2Bulk" for _, v in got)
+                + _balance_line() + (_mzr_balance_line() if any(v == "MZR" for _, v in got)
+                                     or any("MZR" in e for _, e in failed) else "")
+                + (_g2_balance_line() if any(v == "G2Bulk" for _, v in got)
                                      or any("G2Bulk" in e for _, e in failed) else ""))
         return
 
     _set_status(invoice_id, status="done", done=done)
     _send_chat(invoice_id, MSG_DONE)
     via_g2 = any(d.endswith("(G2Bulk)") for d in done)
+    via_mzr = any(d.endswith("(MZR)") for d in done)
     _notify(f"✅ Заказ {invoice_id} выдан автоматически: {' + '.join(done) or plan_text} → {who}."
-            + _profit_line(invoice_id) + _balance_line() + (_g2_balance_line() if via_g2 else ""))
+            + _profit_line(invoice_id) + _balance_line()
+            + (_mzr_balance_line() if via_mzr else "") + (_g2_balance_line() if via_g2 else ""))

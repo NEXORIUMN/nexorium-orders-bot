@@ -3707,12 +3707,25 @@ def _pup_stopped(invoice_id, title):
     _notify(f"⏹ Заказ {invoice_id}: {title} — повторные попытки остановлены, ключ не покупаю.")
 
 
+def _activation_site(links):
+    """Адрес активации из ссылки ByPrice: «https://287.bypriceactivate.pro/fortnite?code=…» -> «287.bypriceactivate.pro/fortnite»."""
+    from urllib.parse import urlparse
+    for link in links or []:
+        u = urlparse(str(link or ""))
+        if u.netloc.endswith("bypriceactivate.pro") and u.path.strip("/"):
+            return u.netloc + "/" + u.path.strip("/")
+    return None
+
+
 def _pup_send(invoice_id, product, codes, qty, label, order_no, margin, attempts=1, supplier=None):
     """Отправить купленные ключи покупателю и отчитаться в группу. supplier="ByPrice" — ключи с bypriceactivate.pro."""
     title = product.get("title", "Товар")
     supplier = supplier or (_get_record(invoice_id) or {}).get("key_supplier") or "PacketUP HUB"
     template = MSG_PUP_TEMPLATES.get(product.get("message", ""), "✅ Спасибо за покупку!\n\n{codes}")
     text = template.format(codes=_pup_codes_line(codes))
+    site = _activation_site((_get_record(invoice_id) or {}).get("bpa_links")) if supplier == "ByPrice" else None
+    if site and site != "bypriceactivate.pro/fortnite":
+        text = text.replace("bypriceactivate.pro/fortnite", site)   # ключ ByPrice активируется на своём адресе
     fn = _hooks.get("send_chat")
     try:
         if not fn:

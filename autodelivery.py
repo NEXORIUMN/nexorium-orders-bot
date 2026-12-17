@@ -3924,7 +3924,23 @@ BPA_FINAL = {"DONE"} | byprice.FAILED
 
 def _bpa_pick(product, qty, fresh=False):
     """Товар ByPrice для карточки: bpa_product_key или слова bpa_match. -> (товар, ошибка)."""
-    items = byprice.products(fresh=fresh)
+    try:
+        items = byprice.products(fresh=fresh)
+    except byprice.ByPriceError as e:
+        key = product.get("bpa_product_key")
+        if not key:
+            raise
+        # список товаров не отдают («Stock is updating») — товар известен по ключу: берём его карточку,
+        # а если и она недоступна — покупаем без проверки наличия (нет товара — ByPrice откажет, возьмём у PacketUP)
+        try:
+            one = byprice.product(key)
+        except byprice.ByPriceError:
+            one = {}
+        if one.get("product_key"):
+            items = [one]
+        else:
+            return {"product_key": key, "display_name": product.get("bpa_name") or key, "price_micro_usdt": None,
+                    "availability": None, "_unchecked": True}, None
     if product.get("bpa_product_key"):
         found = [it for it in items if str(it.get("product_key")) == str(product["bpa_product_key"])]
     else:
@@ -3964,12 +3980,12 @@ def _bpa_try(invoice_id, product, qty, paid_usd, paid_kind, dry, resume):
             if not dry:
                 _notify(f"ℹ️ Заказ {invoice_id}: {title} — {err}. Беру ключ у PacketUP HUB.")
             return False
-        unit = byprice.price(item) or 0
-        cost = unit * qty
+        unit = byprice.price(item)          # None — цену узнаем из ответа на заказ
+        cost = (unit or 0) * qty
         name = item.get("display_name") or item.get("product_key")
         label = f"«{name}» ×{qty}" if qty > 1 else f"«{name}»"
         share = float(product.get("max_cost_share", 1.0))
-        if paid_usd and cost > paid_usd * share:
+        if unit is not None and paid_usd and cost > paid_usd * share:
             _notify(f"ℹ️ Заказ {invoice_id}: {title} — в ByPrice {label} стоит {cost:.2f} USDT, а наша {paid_kind} "
                     f"≈ {paid_usd:.2f} USDT. Пробую PacketUP HUB.")
             return False
@@ -4012,7 +4028,10 @@ def _bpa_try(invoice_id, product, qty, paid_usd, paid_kind, dry, resume):
                     f"второй раз не купит.")
             return True
         public_id = order.get("public_id")
-        _set_status(invoice_id, bpa_order=public_id)
+        if unit is None:     # покупали без списка товаров — цена из самого заказа
+            unit = next((byprice.micro(it.get("unit_price_micro")) for it in order.get("items") or []
+                         if it.get("unit_price_micro") is not None), None)
+        _set_status(invoice_id, bpa_order=public_id, bpa_unit=unit)
     last = {"codes": [], "links": [], "status": ""}
 
     def status_now():
@@ -4064,7 +4083,10 @@ def _bpa_startup_line():
             item, err = _bpa_pick(product, 1, fresh=True)
         except Exception as e:
             item, err = None, f"каталог не получен ({_hide(e)[:100]})"
-        if item:
+        if item and item.get("_unchecked"):
+            line += (f"\n• {product.get('title', key)}: список товаров ByPrice недоступен, покупаю по ключу "
+                     f"«{item.get('product_key')}» без проверки наличия — ByPrice основной, PacketUP запасной")
+        elif item:
             stock = (f", в наличии {item.get('available_quantity')}" if item.get("availability") == "in_stock"
                      else f", {item.get('availability')}")
             line += (f"\n• {product.get('title', key)}: «{item.get('display_name')}» "

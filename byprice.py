@@ -164,6 +164,10 @@ def products(fresh=False):
     return items
 
 
+def product(product_key):
+    return _get_retry(f"/api/v1/store/products/{product_key}", tries=2) or {}
+
+
 def price(item):
     return micro(item.get("price_micro_usdt"))
 

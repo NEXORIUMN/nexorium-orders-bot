@@ -760,6 +760,8 @@
       "_comment": "Набор Fortnite Crew — ключ сначала из ByPrice (bypriceactivate.pro, Store API, токен BPA_API_KEY; товар по bpa_match или точный bpa_product_key), не вышло — из PacketUP HUB (pup_sku). Покупателю — сообщение с инструкцией (bypriceactivate.pro) и ключом в конце, после активации — просьба подтвердить заказ.",
       "title": "Fortnite Crew (набор)",
       "kind": "packetup_code",
+      "bpa_product_key": "fortnite_crew_tr",
+      "bpa_name": "Fortnite Crew (fortnite_crew_tr)",
       "bpa_match": [
         "crew"
       ],

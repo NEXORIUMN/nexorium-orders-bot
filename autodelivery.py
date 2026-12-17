@@ -67,6 +67,7 @@ import requests
 import fragment_stars
 import g2bulk
 import packetup
+import byprice
 
 print = functools.partial(print, flush=True)
 
@@ -460,7 +461,7 @@ def is_on():
 def _hide(text):
     fn = _hooks.get("hide")
     text = str(text)
-    for secret in (EPINBY_KEY, g2bulk.KEY, *fragment_stars.secrets(), *packetup.secrets()):
+    for secret in (EPINBY_KEY, g2bulk.KEY, *fragment_stars.secrets(), *packetup.secrets(), byprice.TOKEN):
         if secret:
             text = text.replace(secret, "***")
     return fn(text) if fn else text
@@ -3706,9 +3707,10 @@ def _pup_stopped(invoice_id, title):
     _notify(f"⏹ Заказ {invoice_id}: {title} — повторные попытки остановлены, ключ не покупаю.")
 
 
-def _pup_send(invoice_id, product, codes, qty, label, order_no, margin, attempts=1):
-    """Отправить купленные ключи покупателю и отчитаться в группу."""
+def _pup_send(invoice_id, product, codes, qty, label, order_no, margin, attempts=1, supplier=None):
+    """Отправить купленные ключи покупателю и отчитаться в группу. supplier="ByPrice" — ключи с bypriceactivate.pro."""
     title = product.get("title", "Товар")
+    supplier = supplier or (_get_record(invoice_id) or {}).get("key_supplier") or "PacketUP HUB"
     template = MSG_PUP_TEMPLATES.get(product.get("message", ""), "✅ Спасибо за покупку!\n\n{codes}")
     text = template.format(codes=_pup_codes_line(codes))
     fn = _hooks.get("send_chat")
@@ -3726,15 +3728,18 @@ def _pup_send(invoice_id, product, codes, qty, label, order_no, margin, attempts
     if product.get("activation_check") == "bypriceactivate":
         # следим, когда покупатель активирует ключ, чтобы попросить подтвердить заказ (_activation_watch_once)
         _set_status(invoice_id, watch_keys=codes, watch_since=time.time(), watch_last=time.time())
-    partial = f"\n⚠️ Выдано {len(codes)} из {qty} — остальное PacketUP вернул на баланс." if len(codes) < qty else ""
+    partial = (f"\n⚠️ Выдано {len(codes)} из {qty} — остальное {supplier} вернул на баланс."
+               if len(codes) < qty else "")
     tries = f"\nКупил с {attempts}-й попытки (до этого у PacketUP не было в наличии)." if attempts > 1 else ""
     try:
-        bal = packetup.balance().get("available")
-        bal_line = f"\n📦 Баланс PacketUP HUB: ${bal}"
+        if supplier == "ByPrice":
+            bal_line = f"\n📦 Баланс ByPrice: {byprice.balance():.2f} USDT"
+        else:
+            bal_line = f"\n📦 Баланс PacketUP HUB: ${packetup.balance().get('available')}"
     except Exception:
         bal_line = ""
     _notify(f"✅ Заказ {invoice_id} выдан автоматически: {title} — ключ с инструкцией отправлен покупателю "
-            f"({', '.join(_mask(c) for c in codes)}).\nPacketUP HUB: {label}, заказ {order_no}"
+            f"({', '.join(_mask(c) for c in codes)}).\n{supplier}: {label}, заказ {order_no}"
             f"{partial}{tries}{_profit_line(invoice_id)}{bal_line}")
 
 
@@ -3763,6 +3768,12 @@ def _deliver_packetup(invoice_id, product, info, resume=None):
         _pup_send(invoice_id, product, list(rec["pup_codes"]), int(rec.get("qty") or qty), rec.get("pup_label") or title,
                   rec.get("pup_order_no") or "?", "", int(rec.get("pup_attempt") or 1))
         return
+
+    # сначала ByPrice (bypriceactivate.pro), если он подключён и у него есть этот товар; не вышло — PacketUP HUB
+    if (product.get("bpa_match") or product.get("bpa_product_key")) and byprice.configured():
+        if _bpa_try(invoice_id, product, qty, paid_usd, paid_kind, dry, resume):
+            return
+        rec = _get_record(invoice_id) or {}
 
     retry_min = float(product.get("oos_retry_minutes", PUP_RETRY_MINUTES))
     deadline = float(rec.get("pup_retry_until") or 0) if resume else 0
@@ -3905,6 +3916,163 @@ def _deliver_packetup(invoice_id, product, info, resume=None):
         unit_price = None
     _cost_add(invoice_id, "pup", unit_price * len(codes) if unit_price is not None else None, "PacketUP")
     _pup_send(invoice_id, product, codes, qty, label, order_no, margin, attempt)
+
+# ---------------------------------------------------------------- ByPrice (bypriceactivate.pro) — ключи Crew
+
+BPA_FINAL = {"DONE"} | byprice.FAILED
+
+
+def _bpa_pick(product, qty, fresh=False):
+    """Товар ByPrice для карточки: bpa_product_key или слова bpa_match. -> (товар, ошибка)."""
+    items = byprice.products(fresh=fresh)
+    if product.get("bpa_product_key"):
+        found = [it for it in items if str(it.get("product_key")) == str(product["bpa_product_key"])]
+    else:
+        ex = re.compile(product["bpa_exclude"], re.I) if product.get("bpa_exclude") else None
+        found = []
+        for it in items:
+            text = f"{it.get('display_name') or ''} {it.get('product_key') or ''}".lower()
+            if all(any(v in text for v in w.lower().split("|")) for w in product.get("bpa_match") or []) \
+                    and not (ex and ex.search(text)):
+                found.append(it)
+    found = [it for it in found if it.get("active") is not False]
+    if not found:
+        return None, "подходящего товара нет в ByPrice"
+    names = sorted({str(it.get("display_name") or it.get("product_key")) for it in found})
+    if len(names) > 1:
+        return None, "в ByPrice подходит несколько товаров, не угадываю: " + "; ".join(names)[:300]
+    avail = [it for it in found if byprice.available(it, qty)]
+    if not avail:
+        return None, f"«{names[0]}» нет в наличии в ByPrice"
+    return min(avail, key=lambda it: byprice.price(it) or 1e9), None
+
+
+def _bpa_try(invoice_id, product, qty, paid_usd, paid_kind, dry, resume):
+    """Купить ключи в ByPrice и отправить покупателю. -> True, если заказ решён здесь (выдан, тест или ручная
+    выдача); False — ByPrice не подошёл, покупаем у PacketUP HUB."""
+    title = product.get("title", "Товар")
+    rec = _get_record(invoice_id) or {}
+    if rec.get("bpa_failed"):
+        return False
+    public_id = rec.get("bpa_order")
+    if not rec.get("bpa_started"):
+        try:
+            item, err = _bpa_pick(product, qty)
+        except byprice.ByPriceError as e:
+            item, err = None, f"ByPrice не ответил ({e.code} {e.message[:100]})"
+        if not item:
+            if not dry:
+                _notify(f"ℹ️ Заказ {invoice_id}: {title} — {err}. Беру ключ у PacketUP HUB.")
+            return False
+        unit = byprice.price(item) or 0
+        cost = unit * qty
+        name = item.get("display_name") or item.get("product_key")
+        label = f"«{name}» ×{qty}" if qty > 1 else f"«{name}»"
+        share = float(product.get("max_cost_share", 1.0))
+        if paid_usd and cost > paid_usd * share:
+            _notify(f"ℹ️ Заказ {invoice_id}: {title} — в ByPrice {label} стоит {cost:.2f} USDT, а наша {paid_kind} "
+                    f"≈ {paid_usd:.2f} USDT. Пробую PacketUP HUB.")
+            return False
+        if dry:
+            _set_status(invoice_id, status="dry_run")
+            _notify(f"🧪 Тест. Заказ {invoice_id}: {title}.\nКупил бы в ByPrice: {label} = {cost:.2f} USDT"
+                    + (f"\nНаша {paid_kind} ≈ {paid_usd:.2f} USDT, прибыль ≈ {paid_usd - cost:.2f} USDT" if paid_usd else "")
+                    + "\nКлюч с инструкцией отправил бы покупателю в чат. Ничего не куплено (тестовый режим).")
+            return True
+        # всё про покупку записано ДО заказа: после перезапуска — тот же Idempotency-Key, без второй покупки
+        _set_status(invoice_id, status="in_progress", bpa_started=True, bpa_key=item.get("product_key"),
+                    bpa_unit=unit, bpa_label=label, pup_label=label, qty=qty, plan=[str(item.get("product_key"))],
+                    paid_usd=paid_usd, paid_kind=paid_kind, key_supplier="ByPrice")
+        rec = _get_record(invoice_id) or {}
+    key, unit, label = rec.get("bpa_key"), rec.get("bpa_unit"), rec.get("bpa_label") or title
+    qty = int(rec.get("qty") or qty)
+    if not public_id:
+        order, err = None, None
+        for net_try in range(NET_RETRIES):
+            try:
+                order = byprice.create_order(key, qty, f"ggsel-{invoice_id}-bpa")
+                break
+            except byprice.ByPriceError as e:
+                err = e
+                if e.code != "NETWORK" and 0 < (e.status or 0) < 500:
+                    break
+                time.sleep(min(5 * 2 ** net_try, 60))
+        if order is None:
+            if err is not None and 0 < (err.status or 0) < 500:
+                # ByPrice отказал (баланс, наличие…) — денег не списал, покупаем у PacketUP
+                _set_status(invoice_id, bpa_failed=f"{err.code} {err.message}"[:200], key_supplier="PacketUP HUB")
+                if re.search(r"balance|fund|wallet|баланс|insufficient|purchasing", f"{err.code} {err.message}", re.I):
+                    _notify("💸 На балансе ByPrice не хватает денег! Пополните баланс.")
+                _notify(f"ℹ️ Заказ {invoice_id}: {title} — ByPrice не принял заказ ({err.code} {err.message[:120]}). "
+                        f"Беру ключ у PacketUP HUB.")
+                return False
+            _set_status(invoice_id, status="manual", error=f"ByPrice: нет ответа на заказ ({err})"[:300])
+            _notify(f"❗ Заказ {invoice_id}: {title} — ByPrice не ответил на покупку ключа ({_hide(err)[:120]}). "
+                    f"Проверьте заказы в кабинете ByPrice. Повтор /crew {invoice_id} безопасен: тот же заказ, "
+                    f"второй раз не купит.")
+            return True
+        public_id = order.get("public_id")
+        _set_status(invoice_id, bpa_order=public_id)
+    last = {"codes": [], "links": [], "status": ""}
+
+    def status_now():
+        data = byprice.get_order(public_id) or {}
+        last["status"] = str(data.get("status") or "").upper()
+        ds = data.get("deliveries") or []
+        if len([d for d in ds if d.get("code")]) < qty:
+            ds = byprice.deliveries(public_id)
+        good = [d for d in ds if d.get("code")]
+        last["codes"] = [str(d["code"]).strip() for d in good]
+        last["links"] = [str(d.get("activation_url") or "") for d in good]
+        if len(last["codes"]) >= qty:
+            return "DONE"
+        return last["status"]
+
+    status = _poll(status_now, BPA_FINAL, label=f"Заказ {invoice_id}")
+    if status != "DONE" and last["codes"] and status in byprice.FAILED | {"TIMEOUT"}:
+        status = "DONE"          # часть ключей выдана — отправляем их, остальное ByPrice вернёт
+    if status == "DONE":
+        codes = last["codes"]
+        _set_status(invoice_id, pup_codes=codes, pup_order_no=f"{public_id}", pup_codes_sent=False,
+                    key_supplier="ByPrice", bpa_links=last["links"])
+        _cost_add(invoice_id, "bpa", unit * len(codes) if unit is not None else None, "ByPrice")
+        _pup_send(invoice_id, product, codes, qty, label, public_id, "", 1, supplier="ByPrice")
+        return True
+    if status == "TIMEOUT":
+        _set_status(invoice_id, status="manual", error=f"ByPrice {public_id}: нет итога")
+        _notify(f"❗ Заказ {invoice_id}: {title} — ByPrice, заказ {public_id} так и не выдал ключ. Проверьте его "
+                f"в кабинете ByPrice. Когда ключ появится, /crew {invoice_id} дошлёт его покупателю (новый не купит).")
+        return True
+    # заказ ByPrice не выполнен (деньги за невыданное возвращаются) — покупаем у PacketUP
+    _set_status(invoice_id, bpa_failed=f"заказ {public_id}: {status}", key_supplier="PacketUP HUB")
+    _notify(f"ℹ️ Заказ {invoice_id}: {title} — ByPrice, заказ {public_id}: статус {status}, ключ не выдан. "
+            f"Беру ключ у PacketUP HUB.")
+    return False
+
+
+def _bpa_startup_line():
+    try:
+        line = byprice.status_line()
+    except Exception as e:
+        return f"⚠️ ByPrice: {_hide(e)[:120]}"
+    if not line or line.startswith("⚠️"):
+        return line
+    for key, product in (_config or {}).get("ggsel_products", {}).items():
+        if key.startswith("_") or not (product.get("bpa_match") or product.get("bpa_product_key")):
+            continue
+        try:
+            item, err = _bpa_pick(product, 1, fresh=True)
+        except Exception as e:
+            item, err = None, f"каталог не получен ({_hide(e)[:100]})"
+        if item:
+            stock = (f", в наличии {item.get('available_quantity')}" if item.get("availability") == "in_stock"
+                     else f", {item.get('availability')}")
+            line += (f"\n• {product.get('title', key)}: «{item.get('display_name')}» "
+                     f"{(byprice.price(item) or 0):.2f} USDT{stock} — ByPrice основной, PacketUP запасной")
+        else:
+            line += f"\n❗ {product.get('title', key)}: {err} — ключи пока берутся у PacketUP HUB"
+    return line
+
 
 CREW_CARD = "105391677"   # карточка с настройками набора Fortnite Crew (товар PacketUP, текст инструкции)
 # В-баксы пишут как угодно: V-БАКСЫ (латинская V + кириллица), В-баксы, V-Bucks, vbucks, вбаксы, «Баксы Фортнайт»…
@@ -4057,7 +4225,14 @@ def _pup_startup_report():
         except Exception as e:
             what = f"каталог не получен ({_hide(e)[:100]})"
         lines.append(f"📦 {product.get('title', key)} (карточка {key}): {mode}; PacketUP: {what}")
-    return "\n".join(lines) or None
+    if any((p.get("bpa_match") or p.get("bpa_product_key")) for k, p in _config.get("ggsel_products", {}).items()
+           if not k.startswith("_")):
+        if byprice.configured():
+            lines.append(_bpa_startup_line() or "")
+        else:
+            lines.append("⚠️ ByPrice: API-токен не найден — в Railway нет BPA_API_KEY (значение stk_…), "
+                         "ключи Crew берутся у PacketUP HUB")
+    return "\n".join(x for x in lines if x) or None
 
 
 def _voucher_startup_report():

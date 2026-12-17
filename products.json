@@ -757,9 +757,13 @@
       "g2_codes": true
     },
     "105391677": {
-      "_comment": "Набор Fortnite Crew — ключ из PacketUP HUB, покупателю сообщение с инструкцией (bypriceactivate.pro) и ключом в конце. pup_sku — точный товар (пусто: ищем по pup_match, нужен ровно один вид товара).",
+      "_comment": "Набор Fortnite Crew — ключ сначала из ByPrice (bypriceactivate.pro, Store API, токен BPA_API_KEY; товар по bpa_match или точный bpa_product_key), не вышло — из PacketUP HUB (pup_sku). Покупателю — сообщение с инструкцией (bypriceactivate.pro) и ключом в конце, после активации — просьба подтвердить заказ.",
       "title": "Fortnite Crew (набор)",
       "kind": "packetup_code",
+      "bpa_match": [
+        "crew"
+      ],
+      "bpa_exclude": "v-?bucks|vbucks|вбакс|в-бакс|year|год",
       "pup_sku": "fortnite-digital-activation-fortnite-crew-1-month",
       "pup_match": [
         "fortnite",

@@ -18,15 +18,17 @@ UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
 _state = {"field": None}
 
 
-def _post(data):
-    headers = {"Referer": BASE + "/query", "Origin": BASE,
+def _post(data, base=None):
+    base = (base or BASE).rstrip("/")
+    headers = {"Referer": base + "/query", "Origin": base,
                "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8"}
+    url = base + "/query/lookup"
     try:
         from curl_cffi import requests as creq   # как настоящий Chrome (на случай защиты от ботов)
-        return creq.post(LOOKUP, data=data, headers=headers, impersonate="chrome", timeout=30)
+        return creq.post(url, data=data, headers=headers, impersonate="chrome", timeout=30)
     except ImportError:
         import requests
-        return requests.post(LOOKUP, data=data, headers={**headers, "User-Agent": UA}, timeout=30)
+        return requests.post(url, data=data, headers={**headers, "User-Agent": UA}, timeout=30)
 
 
 def _required_fields(resp):
@@ -83,7 +85,7 @@ def parse(page, key):
             "key_found": pos >= 0}
 
 
-def check_key(key):
+def check_key(key, base=None):
     """
     -> {"ok": True, "done": bool, "status": str, "nick": str|None, "snippet": str, "field": str}
        или {"ok": False, "error": str}
@@ -100,7 +102,7 @@ def check_key(key):
             continue
         tried.add(field)
         try:
-            resp = _post({field: key})
+            resp = _post({field: key}, base)
         except Exception as e:
             return {"ok": False, "error": f"сайт не ответил: {str(e)[:150]}"}
         if resp.status_code == 422:

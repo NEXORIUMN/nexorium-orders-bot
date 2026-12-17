@@ -3723,9 +3723,17 @@ def _pup_send(invoice_id, product, codes, qty, label, order_no, margin, attempts
     supplier = supplier or (_get_record(invoice_id) or {}).get("key_supplier") or "PacketUP HUB"
     template = MSG_PUP_TEMPLATES.get(product.get("message", ""), "✅ Спасибо за покупку!\n\n{codes}")
     text = template.format(codes=_pup_codes_line(codes))
-    site = _activation_site((_get_record(invoice_id) or {}).get("bpa_links")) if supplier == "ByPrice" else None
+    links = [l for l in (_get_record(invoice_id) or {}).get("bpa_links") or [] if l] if supplier == "ByPrice" else []
+    site = _activation_site(links)
     if site and site != "bypriceactivate.pro/fortnite":
         text = text.replace("bypriceactivate.pro/fortnite", site)   # ключ ByPrice активируется на своём адресе
+    if links:
+        # ссылка активации, которую выдал ByPrice, — как есть, прямо перед ключом
+        uniq = list(dict.fromkeys(links))
+        link_line = ("🔗 Ссылка для активации: " + uniq[0]) if len(uniq) == 1 else \
+            "🔗 Ссылки для активации:\n" + "\n".join(uniq)
+        key_line = _pup_codes_line(codes)
+        text = text.replace(key_line, link_line + "\n" + key_line) if key_line in text else text + "\n" + link_line
     fn = _hooks.get("send_chat")
     try:
         if not fn:
@@ -4239,6 +4247,41 @@ ACT_CHECK_EVERY = 150       # сек между проверками одног�
 ACT_MAX_DAYS = 7
 
 
+BPA_REDEEMED = {"REDEEMED", "USED", "ACTIVATED", "CONSUMED", "APPLIED", "ACTIVATION_COMPLETED"}
+
+
+def _bpa_key_results(rec, keys):
+    """Статус ключей ByPrice: «Проверка кода» на адресе активации из ссылки ByPrice (и на основном сайте),
+    плюс статус выдачи в Store API (redeemed/used — ключ активирован)."""
+    import bypriceactivate
+    from urllib.parse import urlparse
+    hosts = []
+    for link in rec.get("bpa_links") or []:
+        u = urlparse(str(link or ""))
+        if u.netloc.endswith("bypriceactivate.pro"):
+            hosts.append(f"{u.scheme or 'https'}://{u.netloc}")
+    hosts = list(dict.fromkeys(hosts + [bypriceactivate.BASE]))
+    api_done = set()
+    try:
+        for d in byprice.deliveries(rec.get("bpa_order")) if rec.get("bpa_order") else []:
+            if str(d.get("status") or "").upper() in BPA_REDEEMED:
+                api_done.add(str(d.get("code") or "").strip())
+    except Exception:
+        pass
+    out = []
+    for k in keys:
+        if k in api_done:
+            out.append({"ok": True, "done": True, "status": "API ByPrice: активирован"})
+            continue
+        res = None
+        for h in hosts:
+            res = bypriceactivate.check_key(k, base=h)
+            if res.get("ok") and (res.get("done") or res.get("key_found") or res.get("status")):
+                break
+        out.append(res or {"ok": False, "error": "нет ответа"})
+    return out
+
+
 def _activation_watch_once():
     """Выданные ключи (Fortnite Crew): как только сайт активации пишет «начислено» — сообщение покупателю."""
     import bypriceactivate
@@ -4254,7 +4297,10 @@ def _activation_watch_once():
         if time.time() - float(rec.get("watch_last") or 0) < ACT_CHECK_EVERY:
             continue
         _set_status(inv, watch_last=time.time())
-        results = [bypriceactivate.check_key(k) for k in keys]
+        if rec.get("key_supplier") == "ByPrice":
+            results = _bpa_key_results(rec, keys)
+        else:
+            results = [bypriceactivate.check_key(k) for k in keys]
         bad = next((r for r in results if not r.get("ok")), None)
         if bad:
             fails = int(rec.get("watch_fails") or 0) + 1

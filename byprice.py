@@ -12,12 +12,13 @@ API: авторизация «Authorization: Bearer stk_…», ответы в �
 """
 
 import os
+import re
 import threading
 import time
 
 import requests
 
-DEFAULT_BASES = ["https://bypriceactivate.pro", "https://287.bypriceactivate.pro"]
+DEFAULT_BASES = ["https://287.bypriceactivate.pro", "https://bypriceactivate.pro"]
 PRODUCTS_TTL = 5 * 60
 MICRO = 1_000_000
 
@@ -38,6 +39,7 @@ def _token():
 TOKEN, TOKEN_VAR = _token()
 _base = {"url": os.getenv("BPA_BASE", "").strip().rstrip("/") or None}
 _cache = {"products": (0, None)}
+_moved = {}
 _lock = threading.Lock()
 
 
@@ -95,6 +97,15 @@ def _request(method, path, body=None, params=None, idem=None):
                     code, msg = detail.get("code") or r.status_code, detail.get("message") or detail
                 elif detail:
                     msg = detail
+            moved = re.search(r"(https?://[^/\s\"']+)/api/v1/store", str(msg))
+            if (str(code).upper() == "API_MOVED" or moved) and moved and moved.group(1) != base and not _moved.get(path):
+                # «API_MOVED Use https://287.bypriceactivate.pro/api/v1/store» — API этого аккаунта на другом адресе
+                _base["url"] = moved.group(1)
+                _moved[path] = True
+                try:
+                    return _request(method, path, body, params, idem)
+                finally:
+                    _moved.pop(path, None)
             raise ByPriceError(str(code), hide(msg)[:300], r.status_code)
         _base["url"] = base
         return data.get("data", data) if isinstance(data, dict) else data

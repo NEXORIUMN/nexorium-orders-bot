@@ -4071,7 +4071,37 @@ def _bpa_startup_line():
                      f"{(byprice.price(item) or 0):.2f} USDT{stock} — ByPrice основной, PacketUP запасной")
         else:
             line += f"\n❗ {product.get('title', key)}: {err} — ключи пока берутся у PacketUP HUB"
+            if "не получен" in err and not _bpa_recheck["on"]:
+                _bpa_recheck["on"] = True
+                threading.Thread(target=_bpa_recheck_loop, args=(key, product), name="bpa-recheck", daemon=True).start()
     return line
+
+
+_bpa_recheck = {"on": False}
+
+
+def _bpa_recheck_loop(key, product, every=180, total=3600):
+    """Каталог ByPrice при запуске не получен (склад обновлялся) — проверять раз в 3 мин до часа и сообщить итог."""
+    end = time.time() + total
+    err = ""
+    try:
+        while time.time() < end:
+            time.sleep(every)
+            try:
+                item, err = _bpa_pick(product, 1, fresh=True)
+            except Exception as e:
+                item, err = None, f"каталог не получен ({_hide(e)[:100]})"
+            if item:
+                _notify(f"✅ ByPrice снова отвечает. {product.get('title', key)}: «{item.get('display_name')}» "
+                        f"{(byprice.price(item) or 0):.2f} USDT — ключи Crew теперь берутся в ByPrice "
+                        f"(PacketUP — запасной).")
+                return
+            if "не получен" not in err:
+                break
+        _notify(f"⚠️ ByPrice за час так и не отдал список товаров ({err[:150]}). Ключи Crew берутся у PacketUP HUB. "
+                f"Проверить вручную: /bpa crew")
+    finally:
+        _bpa_recheck["on"] = False
 
 
 CREW_CARD = "105391677"   # карточка с настройками набора Fortnite Crew (товар PacketUP, текст инструкции)

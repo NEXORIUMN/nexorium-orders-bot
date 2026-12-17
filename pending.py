@@ -71,6 +71,7 @@ COMMANDS_PROMO = ("promo", "промо")
 COMMANDS_CREW = ("crew", "крю", "отряд")
 COMMANDS_G2 = ("g2", "g2bulk")
 COMMANDS_G2GAME = ("g2game",)
+COMMANDS_BPA = ("bpa", "byprice")
 
 
 def _chat_text(inv):
@@ -828,6 +829,7 @@ HELP = (
     "/pup fortnite crew — поиск в каталоге PacketUP HUB, без покупки\n"
     "/g2 playstation turkey — поиск кодов в G2Bulk (запасной поставщик PSN и App Store), без покупки\n"
     "/g2game petit_planet_un 812345678 — что G2Bulk требует для игры (поля, серверы) и на каком сервере игрок\n"
+    "/bpa crew — товары ByPrice (bypriceactivate.pro): цена, наличие, какой берёт бот для Crew; баланс\n"
     "/fncheck FNCREW-XXXX-XXXX-XXXX — статус ключа на bypriceactivate.pro (зачислен или нет)\n"
     "/epinorder 145018 — заказ EpinBy: статус и что бот видит в поле с кодом\n"
     "/stock — запас кодов: купленные, но не отправленные (новые заказы берут код отсюда)\n"
@@ -837,6 +839,30 @@ HELP = (
     "/promo — промокоды за отзывы 5⭐: как работают и последние выданные\n"
     "/promo 12345678 — создать промокод и отправить покупателю этого заказа вручную"
 )
+
+
+def _bpa_text(args):
+    """/bpa [слово]: товары ByPrice (bypriceactivate.pro) с ценой и наличием, баланс. Ничего не покупает."""
+    import byprice
+    import autodelivery
+    if not byprice.configured():
+        return "ByPrice не подключён: в Railway нет BPA_API_KEY (токен stk_…)."
+    lines = [byprice.status_line() or "ByPrice"]
+    items = byprice.products(fresh=True)
+    word = args.strip().lower()
+    shown = [it for it in items if not word or word in f"{it.get('display_name')} {it.get('product_key')}".lower()]
+    for it in shown[:40]:
+        stock = (f"в наличии {it.get('available_quantity')}" if it.get("availability") == "in_stock"
+                 else str(it.get("availability")))
+        lines.append(f"• {it.get('display_name')} — {(byprice.price(it) or 0):.2f} USDT, {stock} "
+                     f"[{it.get('product_key')}]" + ("" if it.get("active") is not False else " (выключен)"))
+    if not shown:
+        lines.append("Подходящих товаров нет" + (f" по слову «{word}»" if word else ""))
+    crew = (autodelivery._config or {}).get("ggsel_products", {}).get(autodelivery.CREW_CARD)
+    if crew and (crew.get("bpa_match") or crew.get("bpa_product_key")):
+        item, err = autodelivery._bpa_pick(crew, 1)
+        lines.append("Для Crew бот берёт: " + (f"«{item.get('display_name')}»" if item else err))
+    return "\n".join(lines)
 
 
 def _g2game_text(args):
@@ -982,7 +1008,7 @@ def _handle_message(msg):
              or cmd in COMMANDS_CODE or cmd in COMMANDS_CHAT or cmd in COMMANDS_PUP or cmd in COMMANDS_FNCHECK
              or cmd in COMMANDS_EPORDER or cmd in COMMANDS_STOCK or cmd in COMMANDS_STOCKADD
              or cmd in COMMANDS_STOCKDEL or cmd in COMMANDS_TOSTOCK or cmd in COMMANDS_PROMO or cmd in COMMANDS_CREW
-             or cmd in COMMANDS_G2 or cmd in COMMANDS_G2GAME
+             or cmd in COMMANDS_G2 or cmd in COMMANDS_G2GAME or cmd in COMMANDS_BPA
              or cmd in ("start", "help"))
     if not known:
         return
@@ -1064,6 +1090,15 @@ def _handle_message(msg):
                 text = f"❌ /fncheck: ошибка {_hide(e)[:200]}"
             _send(chat_id, html.escape(text)[:4000], reply_to=msg.get("message_id"))
         threading.Thread(target=work_fn, daemon=True).start()
+        return
+    if cmd in COMMANDS_BPA:
+        def work_bpa():
+            try:
+                text = _bpa_text(args)
+            except Exception as e:
+                text = f"❌ /bpa: ошибка {_hide(e)[:200]}"
+            _send(chat_id, html.escape(text)[:4000], reply_to=msg.get("message_id"))
+        threading.Thread(target=work_bpa, daemon=True).start()
         return
     if cmd in COMMANDS_G2GAME:
         def work_g2game():

@@ -133,12 +133,31 @@ def balance():
     return micro(w.get("purchasing_power_micro", w.get("balance_micro")))
 
 
+def _get_retry(path, params=None, tries=4):
+    """GET с повтором, пока ByPrice обновляет склад («SERVICE_UNAVAILABLE: Stock is updating; retry shortly»)."""
+    for n in range(tries):
+        try:
+            return _request("GET", path, params=params)
+        except ByPriceError as e:
+            busy = (e.status or 0) >= 500 or e.code in ("NETWORK", "SERVICE_UNAVAILABLE") or "retry" in e.message.lower()
+            if not busy or n == tries - 1:
+                raise
+            time.sleep(3 * 2 ** n)       # 3, 6, 12 с
+
+
 def products(fresh=False):
     with _lock:
         ts, items = _cache["products"]
         if items is not None and not fresh and time.time() - ts < PRODUCTS_TTL:
             return items
-    data = _request("GET", "/api/v1/store/products", params={"limit": 200, "offset": 0})
+    try:
+        data = _get_retry("/api/v1/store/products", params={"limit": 200, "offset": 0})
+    except ByPriceError:
+        with _lock:
+            ts, items = _cache["products"]
+        if items is not None and time.time() - ts < 6 * 3600:
+            return items                  # склад обновляется — берём прошлый список (наличие проверит сам заказ)
+        raise
     items = data if isinstance(data, list) else (data or {}).get("items") or (data or {}).get("products") or []
     with _lock:
         _cache["products"] = (time.time(), items)
@@ -163,7 +182,7 @@ def create_order(product_key, quantity, idem):
 
 
 def get_order(public_id):
-    return _request("GET", f"/api/v1/store/orders/{public_id}") or {}
+    return _get_retry(f"/api/v1/store/orders/{public_id}", tries=2) or {}
 
 
 def deliveries(public_id):

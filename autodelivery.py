@@ -51,7 +51,7 @@ FRAGMENT_COOKIES, TONCENTER_API_KEY. Пока они не заданы, звёз
 его покупателю в чат GGSel с инструкцией. Если код не пришёл через API — в группу, выдать вручную.
 MZR Games (см. mzr.py) — второй поставщик PUBG UC и наборов: EpinBy -> MZR -> G2Bulk.
     MZR_API_KEY     - ключ из бота MZR Games; без него MZR пропускается
-    MZR_DRY_RUN     - "1" (по умолчанию): MZR пропускается, в группе только отчёт о каталоге; "0": боевой
+    MZR_DRY_RUN     - "0" (по умолчанию): боевой; "1": тест — MZR пропускается, в группе только отчёт о каталоге
     MZR_LOW_BALANCE - порог баланса MZR для напоминания (по умолчанию 20)
     PUP_DRY_RUN     - ключи PacketUP HUB (kind "packetup_code", Fortnite Crew): по умолчанию как dry_run_default
                       (сейчас "0", боевой); "1" — тест, ничего не покупается.
@@ -89,7 +89,7 @@ G2_DRY_RUN = DRY_RUN or os.getenv("G2BULK_DRY_RUN", "1").strip().lower() not in 
 # Запасной поставщик для PUBG UC: если EpinBy пакет точно не выдал — покупаем его в G2Bulk
 G2_UC_FALLBACK = os.getenv("G2BULK_UC_FALLBACK", "on").strip().lower() not in ("0", "off", "false", "no")
 # MZR Games — второй поставщик для PUBG UC и наборов (между EpinBy и G2Bulk)
-MZR_DRY_RUN = DRY_RUN or os.getenv("MZR_DRY_RUN", "1").strip().lower() not in ("0", "off", "false", "no")
+MZR_DRY_RUN = DRY_RUN or os.getenv("MZR_DRY_RUN", "0").strip().lower() not in ("0", "off", "false", "no")
 MZR_LOW_BALANCE = float(os.getenv("MZR_LOW_BALANCE", "20") or 20)
 G2_PUBG_GAME = os.getenv("G2BULK_PUBG_GAME", "").strip()   # код игры в G2Bulk; пусто — найти самому
 BUYER_ERROR_MESSAGES = os.getenv("BUYER_ERROR_MESSAGES", "off").strip().lower() in ("on", "1", "true", "yes")

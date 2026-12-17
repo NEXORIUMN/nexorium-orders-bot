@@ -4014,7 +4014,9 @@ def _bpa_try(invoice_id, product, qty, paid_usd, paid_kind, dry, resume):
                     break
                 time.sleep(min(5 * 2 ** net_try, 60))
         if order is None:
-            if err is not None and 0 < (err.status or 0) < 500:
+            refused = err is not None and (0 < (err.status or 0) < 500 or str(err.code).upper() == "SERVICE_UNAVAILABLE"
+                                           or "stock is updating" in str(err.message).lower())
+            if refused:
                 # ByPrice отказал (баланс, наличие…) — денег не списал, покупаем у PacketUP
                 _set_status(invoice_id, bpa_failed=f"{err.code} {err.message}"[:200], key_supplier="PacketUP HUB")
                 if re.search(r"balance|fund|wallet|баланс|insufficient|purchasing", f"{err.code} {err.message}", re.I):

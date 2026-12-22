@@ -72,6 +72,7 @@ COMMANDS_CREW = ("crew", "крю", "отряд")
 COMMANDS_G2 = ("g2", "g2bulk")
 COMMANDS_G2GAME = ("g2game",)
 COMMANDS_BPA = ("bpa", "byprice")
+COMMANDS_STATS = ("stats", "stat", "стат", "статистика")
 
 
 def _chat_text(inv):
@@ -204,6 +205,50 @@ def _fill_log_fields(inv, **fields):
                 rec[k] = v
         log[inv] = rec
         _save_log(log)
+
+
+def _num(value):
+    try:
+        value = float(str(value).replace(",", ".").replace(" ", ""))
+    except (TypeError, ValueError):
+        return None
+    return value if value == value else None
+
+
+def store_infos(infos, failed=()):
+    """Записывает в журнал суммы заказов из подробностей GGSel — для /stats.
+    infos: {номер: подробности заказа}; failed: номера, по которым GGSel подробности не отдал."""
+    if not infos and not failed:
+        return
+    try:
+        with _file_lock:
+            log = _load_log()
+            for inv, info in (infos or {}).items():
+                if not isinstance(info, dict):
+                    continue
+                inv = str(inv)
+                rec = log.get(inv) or {"added": time.time()}
+                rec.update(a=_num(info.get("amount")), pp=_num(info.get("profit")),
+                           c=str(info.get("currency_type") or "RUB"), s=info.get("invoice_state"), ft=time.time())
+                rec.pop("mf", None)
+                for key, value in (("d", info.get("date_pay") or info.get("purchase_date")), ("n", info.get("name")),
+                                   ("p", info.get("item_id") or info.get("product_id"))):
+                    if value and not rec.get(key):
+                        rec[key] = str(value)
+                log[inv] = rec
+            for inv in failed or ():
+                rec = log.get(str(inv))
+                if rec is not None:
+                    rec["mf"] = int(rec.get("mf") or 0) + 1
+            _save_log(log)
+    except Exception as e:
+        print("Команды: не удалось записать суммы заказов:", _hide(e)[:200])
+
+
+def record_info(inv, info):
+    """Суммы нового заказа — в журнал (вызывается из main.py)."""
+    if info:
+        store_infos({str(inv): info})
 
 
 def _load_cache():
@@ -545,7 +590,7 @@ def count_pending(start, end, progress=None):
         in_range = [x for x in in_range if x[1] in cache or x[1] in keep]
         to_check = to_check[-MAX_CHECK:]
 
-    counts, pending, failed, final_new = {}, [], [], {}
+    counts, pending, failed, final_new, infos = {}, [], [], {}, {}
     checked = 0
     errors_in_row = 0
     for dt, inv, rec in in_range:
@@ -566,6 +611,10 @@ def count_pending(start, end, progress=None):
                     raise RuntimeError("GGSel не отдаёт подробности заказов, попробуйте позже")
                 continue
             errors_in_row = 0
+            infos[inv] = info                # суммы заказа — для /stats
+            if len(infos) >= 50:
+                store_infos(infos)
+                infos = {}
             raw = _raw_status(info)
             if classify(raw) in FINAL:
                 final_new[inv] = raw
@@ -581,6 +630,7 @@ def count_pending(start, end, progress=None):
                 "amount": (info or {}).get("amount"), "currency": (info or {}).get("currency_type"),
             })
     _cache_final(final_new)
+    store_infos(infos)
     return {"counts": counts, "pending": pending, "failed": failed, "total": len(in_range),
             "earliest": earliest, "skipped": skipped, "undated": undated}
 
@@ -816,6 +866,9 @@ HELP = (
     "/pending 01.12-05.12 — за период\n"
     "/pending 7 — за последние 7 дней\n"
     "/order 12345678 — статус одного заказа\n"
+    "/stats — статистика продаж: выбор товара и периода (3 дня, неделя, 2 недели, месяц) кнопками\n"
+    "/stats 105391677 7 — товар по номеру карточки за 7 дней; /stats crew — поиск по названию; "
+    "/stats все 30 — все товары за месяц\n"
     "/fragment — проверить Fragment: кошелёк, баланс, вход\n"
     "/fragment @username 50 — тест покупки звёзд без оплаты (счёт создаётся, но не оплачивается)\n"
     "/stars 12345678 — выдать звёзды по заказу через Fragment, если автовыдача не прошла (с оплатой!)\n"
@@ -1009,7 +1062,7 @@ def _handle_message(msg):
              or cmd in COMMANDS_EPORDER or cmd in COMMANDS_STOCK or cmd in COMMANDS_STOCKADD
              or cmd in COMMANDS_STOCKDEL or cmd in COMMANDS_TOSTOCK or cmd in COMMANDS_PROMO or cmd in COMMANDS_CREW
              or cmd in COMMANDS_G2 or cmd in COMMANDS_G2GAME or cmd in COMMANDS_BPA
-             or cmd in ("start", "help"))
+             or cmd in COMMANDS_STATS or cmd in ("start", "help"))
     if not known:
         return
     if not _allowed(chat, user):
@@ -1019,6 +1072,11 @@ def _handle_message(msg):
     chat_id = chat["id"]
     if cmd in ("start", "help"):
         _send(chat_id, HELP)
+        return
+    if cmd in COMMANDS_STATS:
+        import stats
+        threading.Thread(target=stats.handle_command, args=(chat_id, args, msg.get("message_id")),
+                         daemon=True).start()
         return
     if cmd in COMMANDS_ORDER:
         invs = re.findall(r"\d{5,}", args)[:5]   # можно несколько номеров через пробел
@@ -1248,12 +1306,16 @@ def _handle_callback(cb):
         tg("answerCallbackQuery", callback_query_id=cb["id"])
     except Exception:
         pass
-    if not data.startswith("pd:") or not chat:
+    if not (data.startswith("pd:") or data.startswith("st:")) or not chat:
         return
     if not _allowed(chat, cb.get("from")):
         return
     chat_id, mid = chat["id"], msg.get("message_id")
     parts = data.split(":")
+    if data.startswith("st:"):
+        import stats
+        threading.Thread(target=stats.handle_callback, args=(chat_id, mid, parts), daemon=True).start()
+        return
     kind = parts[1] if len(parts) > 1 else ""
     if kind == "noop":
         return
@@ -1304,6 +1366,7 @@ def _poll_loop():
     try:
         cmds = [{"command": "pending", "description": "Заказы в статусе «ожидает» за период"},
                 {"command": "order", "description": "Статус заказа по номеру"},
+                {"command": "stats", "description": "Статистика продаж товара за 3 дня, неделю, 2 недели, месяц"},
                 {"command": "fragment", "description": "Проверка Fragment (звёзды), без оплаты"},
                 {"command": "stars", "description": "Выдать звёзды по заказу через Fragment (с оплатой)"},
                 {"command": "epin", "description": "Поиск в каталоге EpinBy, без покупки"},
@@ -1376,6 +1439,7 @@ def _backfill(seen_ids):
             raw = _raw_status(info)
             when = info.get("date_pay") or info.get("purchase_date")
             _fill_log_fields(inv, d=when, n=info.get("name"), p=str(info.get("item_id") or ""))
+            store_infos({inv: info})    # суммы заказа — для /stats
             if classify(raw) in FINAL:
                 final[inv] = raw
             if len(final) >= 50:

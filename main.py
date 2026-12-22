@@ -28,6 +28,7 @@ Telegram Stars напрямую через Fragment (см. fragment_stars.py):
 Команды в Telegram (см. pending.py):
     /pending         - заказы в статусе доставки «ожидает» за выбранный период
     /order <номер>   - статус одного заказа
+    /stats           - статистика продаж товара за 3 дня, неделю, 2 недели, месяц (см. stats.py)
 """
 
 import functools
@@ -46,6 +47,7 @@ import autodelivery
 import review_promo
 import ggsel_cabinet
 import pending
+import stats
 
 print = functools.partial(print, flush=True)  # чтобы логи появлялись сразу
 
@@ -476,6 +478,7 @@ def main():
     pending.setup(tg_token=TG_TOKEN, chat_id=TG_CHAT_ID, get_last_sales=get_last_sales,
                   get_order_info=get_order_info, notify=notify, hide=hide, money=money,
                   seen_ids=seen)
+    stats.setup()
 
     print("Работаю.")
     delay = BACKOFF_START
@@ -490,6 +493,7 @@ def main():
             new = [s for s in sales if sale_id(s) and sale_id(s) not in seen]
             for sale in reversed(new):
                 info = get_order_info(sale_id(sale))
+                pending.record_info(sale_id(sale), info)
                 send_telegram(format_sale(sale, info))
                 seen.append(sale_id(sale))
                 save_seen(seen)

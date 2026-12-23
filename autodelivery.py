@@ -1054,6 +1054,64 @@ def _mzr_named_offer(names):
     return None, None
 
 
+def _mzr_game(rule):
+    """
+    Игра в MZR по правилу карточки "mzr": {"category": "регулярка названия категории", "exclude": "..."}.
+    -> (kind, пакеты [{id, title, unit_price}], ошибка). Только если категория ровно одна и покупается по ID.
+    """
+    want = re.compile(rule.get("category") or "^$", re.I)
+    ex = re.compile(rule["exclude"], re.I) if rule.get("exclude") else None
+    cats = [c for c in mzr.categories() if c.get("is_auto") and want.search(str(c.get("name") or ""))
+            and not (ex and ex.search(str(c.get("name") or "")))]
+    if len(cats) != 1:
+        names = ", ".join(str(c.get("name")) for c in cats) or "нет"
+        return None, [], f"игра не найдена однозначно (подходят: {names})"
+    guide = mzr.game_guide(cats[0]["id"])
+    kind = mzr.guide_kind(guide)
+    if not kind:
+        return None, [], f"«{cats[0].get('name')}» в MZR продаётся кодами, не по ID"
+    need = {str(f.get("key")) for f in guide.get("fields") or [] if f.get("required")} - {"player_id", "callback_url"}
+    if need:
+        return None, [], f"«{cats[0].get('name')}» требует ещё поля: {', '.join(sorted(need))}"
+    return kind, [p for p in guide.get("packages") or [] if p.get("id")], None
+
+
+def _mzr_game_part_buy(invoice_id, idx, part, rule, player_id):
+    """Часть заказа другой игры (Arena Breakout и т.п.) в MZR. -> (успех, ошибка, точно_не_выдано)"""
+    try:
+        kind, packs, err = _mzr_game(rule)
+    except mzr.MzrError as e:
+        return False, f"каталог не получен ({_hide(e.message)[:120]})", True
+    if err:
+        return False, err, True
+    if part.get("amount"):
+        # только пакет ровно того же размера: «510» (как реальное количество) или «500» (как у EpinBy)
+        amount = int(part["amount"])
+        ep_base = _pack_amount(part.get("ep_name") or "")
+        hits = []
+        for pk in packs:
+            nums = [int(x.replace(",", "")) for x in re.findall(r"\d[\d,]*", str(pk.get("title") or ""))]
+            if nums and (sum(nums) == amount or (len(nums) == 1 and ep_base and nums[0] == ep_base)):
+                hits.append(pk)
+        if len(hits) != 1:
+            return False, (f"в MZR нет пакета ровно {amount} (или подходит не один; есть: "
+                           f"{', '.join(str(pk.get('title')) for pk in packs)[:200] or 'нет пакетов'})"), True
+        offer = hits[0]
+    else:
+        offer = None
+        for want in (part["label"], part.get("want")):
+            if not want:
+                continue
+            w = _g2_words(want)
+            found = [pk for pk in packs if _g2_words(pk.get("title")) == w]
+            if len(found) == 1:
+                offer = found[0]
+                break
+        if not offer:
+            return False, f"«{part.get('want') or part['label']}» нет в каталоге MZR (или подходит не один товар)", True
+    return _mzr_buy_one(invoice_id, f"p{idx}", kind, offer, player_id)
+
+
 def _mzr_part_buy(invoice_id, idx, part, player_id):
     """Часть заказа наборов PUBG в MZR. -> (успех, ошибка, точно_не_выдано)"""
     try:
@@ -1094,6 +1152,17 @@ def _mzr_startup_report():
                      + (f"\n❗ нельзя собрать в MZR: {', '.join(miss)}" if miss else ""))
     except Exception as e:
         lines.append(f"⚠️ UC в MZR: каталог не получен ({_hide(e)[:120]})")
+    games = {}
+    for v in _config.get("ggsel_products", {}).values():
+        if isinstance(v, dict) and isinstance(v.get("mzr"), dict):
+            games.setdefault(v["mzr"].get("category"), (v.get("title") or v["mzr"].get("category"), v["mzr"]))
+    for title, rule in games.values():
+        try:
+            kind, packs, err = _mzr_game(rule)
+            lines.append(f"MZR для «{title}»: " + (f"❗ {err}" if err else
+                         ", ".join(str(pk.get("title")) for pk in packs)[:400] or "❗ пакетов нет"))
+        except Exception as e:
+            lines.append(f"⚠️ MZR для «{title}»: каталог не получен ({_hide(e)[:120]})")
     names = []
     for v in _config.get("ggsel_products", {}).values():
         if isinstance(v, dict) and (v.get("g2_fallback") or {}).get("match") == "pubg mobile":
@@ -5988,10 +6057,16 @@ def _deliver_mix(invoice_id, product, info, resume=None):
             ok, err, via = _buy_uc_part(invoice_id, idx, part["uc"], part["ids"], player_id)
         elif rule:
             pubg = rule.get("match") == "pubg mobile" and not part.get("amount")
+            mzr_rule = product.get("mzr")
+            if pubg:
+                mzr_fn = lambda part=part, idx=idx: _mzr_part_buy(invoice_id, idx, part, player_id)
+            elif mzr_rule:
+                mzr_fn = lambda part=part, idx=idx: _mzr_game_part_buy(invoice_id, idx, part, mzr_rule, player_id)
+            else:
+                mzr_fn = None
             ok, err, via = _buy_with_fallback(
                 invoice_id, idx, part["label"], _part_ids(invoice_id, idx, part["ids"]), player_id,
-                lambda part=part, idx=idx: _g2_part_buy(invoice_id, idx, part, rule, player_id),
-                (lambda part=part, idx=idx: _mzr_part_buy(invoice_id, idx, part, player_id)) if pubg else None)
+                lambda part=part, idx=idx: _g2_part_buy(invoice_id, idx, part, rule, player_id), mzr_fn)
         else:
             ok, _, err, definitive = _buy_ids_ex(invoice_id, idx, part["label"], part["ids"], player_id)
             err = None if ok else _ep_human(err, definitive)

@@ -342,11 +342,12 @@
       }
     },
     "103135767": {
+      "_comment": "Arena Breakout: Infinity (ПК). Поставщики: EpinBy -> MZR -> G2Bulk; к следующему — только при точном отказе.",
       "title": "Arena Breakout: Infinity",
       "kind": "epinby_mix",
       "category_name": "Arena Breakout Infinite",
       "dry_run_env": "ARENA_DRY_RUN",
-      "id_option": "user id",
+      "id_option": "user id|свой id|твой id|ваш id|id игрока",
       "unit_title": "облигаций",
       "amount_packs": {
         "100": "100",
@@ -373,6 +374,10 @@
       "dry_run_default": "0",
       "g2_fallback": {
         "match": "arena breakout"
+      },
+      "mzr": {
+        "category": "arena\\s*breakout.*infinit",
+        "exclude": "mobile"
       }
     },
     "103135733": {
@@ -410,11 +415,12 @@
       }
     },
     "102900310": {
+      "_comment": "Arena Breakout: Infinity (ПК). Поставщики: EpinBy -> MZR -> G2Bulk; к следующему — только при точном отказе.",
       "title": "Arena Breakout: Infinity",
       "kind": "epinby_mix",
       "category_name": "Arena Breakout Infinite",
       "dry_run_env": "ARENA_DRY_RUN",
-      "id_option": "user id",
+      "id_option": "user id|свой id|твой id|ваш id|id игрока",
       "unit_title": "облигаций",
       "amount_packs": {
         "100": "100",
@@ -441,14 +447,19 @@
       "dry_run_default": "0",
       "g2_fallback": {
         "match": "arena breakout"
+      },
+      "mzr": {
+        "category": "arena\\s*breakout.*infinit",
+        "exclude": "mobile"
       }
     },
     "102900307": {
+      "_comment": "Arena Breakout: Infinity (ПК). Поставщики: EpinBy -> MZR -> G2Bulk; к следующему — только при точном отказе.",
       "title": "Arena Breakout: Infinity",
       "kind": "epinby_mix",
       "category_name": "Arena Breakout Infinite",
       "dry_run_env": "ARENA_DRY_RUN",
-      "id_option": "user id",
+      "id_option": "user id|свой id|твой id|ваш id|id игрока",
       "unit_title": "облигаций",
       "amount_packs": {
         "100": "100",
@@ -475,14 +486,19 @@
       "dry_run_default": "0",
       "g2_fallback": {
         "match": "arena breakout"
+      },
+      "mzr": {
+        "category": "arena\\s*breakout.*infinit",
+        "exclude": "mobile"
       }
     },
     "102900305": {
+      "_comment": "Arena Breakout: Infinity (ПК). Поставщики: EpinBy -> MZR -> G2Bulk; к следующему — только при точном отказе.",
       "title": "Arena Breakout: Infinity",
       "kind": "epinby_mix",
       "category_name": "Arena Breakout Infinite",
       "dry_run_env": "ARENA_DRY_RUN",
-      "id_option": "user id",
+      "id_option": "user id|свой id|твой id|ваш id|id игрока",
       "unit_title": "облигаций",
       "amount_packs": {
         "100": "100",
@@ -509,14 +525,19 @@
       "dry_run_default": "0",
       "g2_fallback": {
         "match": "arena breakout"
+      },
+      "mzr": {
+        "category": "arena\\s*breakout.*infinit",
+        "exclude": "mobile"
       }
     },
     "102900303": {
+      "_comment": "Arena Breakout: Infinity (ПК). Поставщики: EpinBy -> MZR -> G2Bulk; к следующему — только при точном отказе.",
       "title": "Arena Breakout: Infinity",
       "kind": "epinby_mix",
       "category_name": "Arena Breakout Infinite",
       "dry_run_env": "ARENA_DRY_RUN",
-      "id_option": "user id",
+      "id_option": "user id|свой id|твой id|ваш id|id игрока",
       "unit_title": "облигаций",
       "amount_packs": {
         "100": "100",
@@ -543,14 +564,19 @@
       "dry_run_default": "0",
       "g2_fallback": {
         "match": "arena breakout"
+      },
+      "mzr": {
+        "category": "arena\\s*breakout.*infinit",
+        "exclude": "mobile"
       }
     },
     "102900297": {
+      "_comment": "Arena Breakout: Infinity (ПК). Поставщики: EpinBy -> MZR -> G2Bulk; к следующему — только при точном отказе.",
       "title": "Arena Breakout: Infinity",
       "kind": "epinby_mix",
       "category_name": "Arena Breakout Infinite",
       "dry_run_env": "ARENA_DRY_RUN",
-      "id_option": "user id",
+      "id_option": "user id|свой id|твой id|ваш id|id игрока",
       "unit_title": "облигаций",
       "amount_packs": {
         "100": "100",
@@ -577,14 +603,19 @@
       "dry_run_default": "0",
       "g2_fallback": {
         "match": "arena breakout"
+      },
+      "mzr": {
+        "category": "arena\\s*breakout.*infinit",
+        "exclude": "mobile"
       }
     },
     "102900281": {
+      "_comment": "Arena Breakout: Infinity (ПК). Поставщики: EpinBy -> MZR -> G2Bulk; к следующему — только при точном отказе.",
       "title": "Arena Breakout: Infinity",
       "kind": "epinby_mix",
       "category_name": "Arena Breakout Infinite",
       "dry_run_env": "ARENA_DRY_RUN",
-      "id_option": "user id",
+      "id_option": "user id|свой id|твой id|ваш id|id игрока",
       "unit_title": "облигаций",
       "amount_packs": {
         "100": "100",
@@ -611,14 +642,19 @@
       "dry_run_default": "0",
       "g2_fallback": {
         "match": "arena breakout"
+      },
+      "mzr": {
+        "category": "arena\\s*breakout.*infinit",
+        "exclude": "mobile"
       }
     },
     "102900099": {
+      "_comment": "Arena Breakout: Infinity (ПК). Поставщики: EpinBy -> MZR -> G2Bulk; к следующему — только при точном отказе.",
       "title": "Arena Breakout: Infinity",
       "kind": "epinby_mix",
       "category_name": "Arena Breakout Infinite",
       "dry_run_env": "ARENA_DRY_RUN",
-      "id_option": "user id",
+      "id_option": "user id|свой id|твой id|ваш id|id игрока",
       "unit_title": "облигаций",
       "amount_packs": {
         "100": "100",
@@ -645,6 +681,10 @@
       "dry_run_default": "0",
       "g2_fallback": {
         "match": "arena breakout"
+      },
+      "mzr": {
+        "category": "arena\\s*breakout.*infinit",
+        "exclude": "mobile"
       }
     },
     "_arena_help": {

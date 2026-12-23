@@ -131,6 +131,36 @@ def recharge_offers(fresh=False):
     return _offers("recharge", fresh)
 
 
+def categories(fresh=False):
+    """Все категории: [{id, name, is_auto, ...}]"""
+    now = time.time()
+    if not fresh and "cat" in _cache and now - _cache["cat"][0] < CACHE_TTL * 10:
+        return _cache["cat"][1]
+    data = _request("GET", "/category")
+    items = data if isinstance(data, list) else []
+    _cache["cat"] = (now, items)
+    return items
+
+
+def game_guide(category_id, fresh=False):
+    """Как купить игру через API: {"purchase": {"url": ...}, "fields": [...], "packages": [...]}"""
+    key = f"guide:{category_id}"
+    now = time.time()
+    if not fresh and key in _cache and now - _cache[key][0] < CACHE_TTL:
+        return _cache[key][1]
+    data = _request("GET", f"/topup/recharge/docs/{int(category_id)}")
+    data = data if isinstance(data, dict) else {}
+    _cache[key] = (now, data)
+    return data
+
+
+def guide_kind(guide):
+    """Какой список покупки у игры: pubgMobile / pubgWeb / recharge / freeFire / jawaker; коды -> None."""
+    url = str((guide.get("purchase") or {}).get("url") or "")
+    m = re.search(r"/topup/([A-Za-z]+)/offers/", url)
+    return m.group(1) if m else None
+
+
 def balance():
     return float(_request("GET", "/getMe").get("balance") or 0)
 

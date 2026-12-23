@@ -4086,7 +4086,9 @@ def _pup_send(invoice_id, product, codes, qty, label, order_no, margin, attempts
     if product.get("thank_you_after") and thank_you.active() and not thank_you.already(invoice_id):
         # вслед за инструкцией — новогоднее сообщение с промокодом (текст из products.json → thank_you)
         try:
-            fn(invoice_id, thank_you.text())
+            card = next((k for k, v in _config.get("ggsel_products", {}).items() if v is product),
+                        (_get_record(invoice_id) or {}).get("product_id"))
+            fn(invoice_id, thank_you.text(card))
             thank_you.mark(invoice_id, sent="crew")
         except Exception as e:
             print(f"Заказ {invoice_id}: сообщение с промокодом не отправилось:", _hide(e)[:150])

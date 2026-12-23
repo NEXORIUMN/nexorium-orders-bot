@@ -80,9 +80,18 @@ def is_card(product_id):
     return str(product_id or "") in {str(c) for c in _cfg().get("cards") or []}
 
 
-def text():
+def text(product_id=None):
     t = _cfg().get("text") or ""
-    return "\n".join(t) if isinstance(t, list) else str(t)
+    lines = list(t) if isinstance(t, list) else str(t).split("\n")
+    # свои строки для отдельных карточек (например, ссылка на В-баксы только покупателям Fortnite)
+    for ex in _cfg().get("extra") or []:
+        if str(product_id or "") not in {str(c) for c in ex.get("cards") or []}:
+            continue
+        add = ex.get("text") or []
+        add = list(add) if isinstance(add, list) else [str(add)]
+        pos = next((i + 1 for i, ln in enumerate(lines) if ex.get("after") and str(ln).startswith(ex["after"])), len(lines))
+        lines[pos:pos] = add
+    return "\n".join(lines)
 
 
 def _since():
@@ -115,7 +124,7 @@ def done_text(invoice_id, product_id):
         return None
     if already(invoice_id):
         return ""
-    return text()
+    return text(product_id)
 
 
 def _check_once():
@@ -144,7 +153,7 @@ def _check_once():
             if already(inv):            # автовыдача успела раньше
                 continue
             try:
-                _ctx["send_chat"](inv, text())
+                _ctx["send_chat"](inv, text(rec.get("p")))
                 mark(inv, sent=status)
                 print("Благодарность отправлена, заказ", inv)
             except Exception as e:

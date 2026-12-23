@@ -4083,6 +4083,13 @@ def _pup_send(invoice_id, product, codes, qty, label, order_no, margin, attempts
                 f"новый не купит):\n" + "\n".join(codes))
         return
     _set_status(invoice_id, status="done", pup_codes_sent=True)
+    if product.get("thank_you_after") and thank_you.active() and not thank_you.already(invoice_id):
+        # вслед за инструкцией — новогоднее сообщение с промокодом (текст из products.json → thank_you)
+        try:
+            fn(invoice_id, thank_you.text())
+            thank_you.mark(invoice_id, sent="crew")
+        except Exception as e:
+            print(f"Заказ {invoice_id}: сообщение с промокодом не отправилось:", _hide(e)[:150])
     if product.get("activation_check") == "bypriceactivate":
         # следим, когда покупатель активирует ключ, чтобы попросить подтвердить заказ (_activation_watch_once)
         _set_status(invoice_id, watch_keys=codes, watch_since=time.time(), watch_last=time.time())

@@ -3,7 +3,7 @@
 
 Как работает:
   * Автовыдача: вместо обычного «Ваш заказ готов!» уходит этот текст.
-  * Ручная выдача: бот раз в несколько минут смотрит статус заказов этих карточек у GGSel
+  * Ручная выдача: бот каждые ~20 секунд смотрит статус заказов этих карточек у GGSel
     и, как только заказ отмечен доставленным / подтверждён / выполнен, отправляет текст.
   * Каждому заказу — один раз (журнал thanks_sent.json в STATE_DIR).
   * Берутся только заказы, сделанные после включения функции, — старым покупателям не пишем.
@@ -26,13 +26,17 @@ print = functools.partial(print, flush=True)
 STATE_DIR = os.getenv("STATE_DIR", ".").strip() or "."
 STATE_FILE = os.path.join(STATE_DIR, "thanks_sent.json")
 MSK = timezone(timedelta(hours=3))
-CHECK_EVERY = 180          # секунд между проверками статусов
-REQUEST_PAUSE = 1.0        # пауза между запросами к GGSel
+CHECK_EVERY = 20           # секунд между проходами
+FRESH_AGE = 2 * 86400      # заказы моложе 2 суток проверяем каждые FRESH_EVERY секунд
+FRESH_EVERY = 20
+OLD_EVERY = 300            # старше — раз в 5 минут, чтобы не нагружать GGSel
+REQUEST_PAUSE = 0.5        # пауза между запросами к GGSel
 MAX_AGE = 14 * 86400       # заказы старше — больше не проверяем
 DONE = {"delivered", "confirmed", "completed"}
 DEAD = {"refunded", "cancelled"}
 
 _lock = threading.Lock()
+_last_check = {}           # заказ -> когда последний раз спрашивали статус
 _ctx = {"config": {}, "send_chat": None, "get_order_info": None, "load_log": None,
         "status_of": None, "hide": str, "started": False}
 
@@ -142,6 +146,10 @@ def _check_once():
         added = float(rec.get("added") or 0)
         if added < since or now - added > MAX_AGE:
             continue
+        every = FRESH_EVERY if now - added < FRESH_AGE else OLD_EVERY
+        if now - _last_check.get(inv, 0) < every:
+            continue
+        _last_check[inv] = time.time()
         info = _ctx["get_order_info"](inv)
         time.sleep(REQUEST_PAUSE)
         if not info:
@@ -161,7 +169,7 @@ def _check_once():
 
 
 def _loop():
-    time.sleep(30)
+    time.sleep(10)
     while True:
         try:
             _check_once()

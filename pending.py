@@ -1137,7 +1137,11 @@ def _handle_message(msg):
             import bypriceactivate
             try:
                 r = bypriceactivate.check_key(key)
-                if r.get("ok"):
+                if r.get("ok") and r.get("parsed") is False:
+                    text = (f"🔑 {key}: ❓ не удалось прочитать статус — сайт bypriceactivate.pro, похоже, "
+                            f"поменял страницу. Проверьте ключ вручную на сайте (раздел «Проверка кода»).\n"
+                            f"Текст страницы: {r.get('snippet') or '—'}")
+                elif r.get("ok"):
                     text = (f"🔑 {key}: {'✅ зачислено' if r.get('done') else '⏳ ещё не зачислено'}\n"
                             f"Статус на сайте: {r.get('snippet') or '—'}"
                             + (f"\nНик игрока: {r['nick']}" if r.get("nick") else "")

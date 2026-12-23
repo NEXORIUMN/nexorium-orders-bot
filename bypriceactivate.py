@@ -80,9 +80,13 @@ def parse(page, key):
     card = f"{status} {desc}".lower()
     done = ("начислен" in card or status.lower() in ("готово", "выполнено", "активирован", "активировано")) \
         and "не начислен" not in card and "не активирован" not in card
-    snippet = " · ".join(ln for ln in (status, desc) if ln)[:300] or " · ".join(lines[:8])[:300]
+    snippet = " · ".join(ln for ln in (status, desc) if ln)[:300]
+    if not snippet:
+        # карточку результата не нашли (сайт поменял страницу) — покажем текст вокруг ключа, чтобы поправить разбор
+        around = text[max(0, pos - 300):pos + 500] if pos >= 0 else text[-800:]
+        snippet = " · ".join(ln for ln in around.split("\n") if ln)[:700]
     return {"done": bool(done), "status": status, "desc": desc, "nick": nick, "snippet": snippet,
-            "key_found": pos >= 0}
+            "key_found": pos >= 0, "parsed": bool(status)}
 
 
 def check_key(key, base=None):

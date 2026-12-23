@@ -53,20 +53,29 @@ def _text(page):
     return "\n".join(ln for ln in lines if ln)
 
 
+_LABELS = ("активационный код", "activation code", "aktivasyon kodu", "激活码")
+_NICK = r"(?:Ник игрока|Player name|Oyuncu adı|玩家名称)"
+_DONE_WORDS = ("готово", "выполнено", "активирован", "активировано", "done", "completed", "activated", "success")
+
+
 def parse(page, key):
-    """HTML результата -> {done, status, nick, snippet}."""
+    """HTML результата -> {done, status, nick, snippet}. Страница бывает на русском и на английском."""
     text = _text(page)
     low = text.lower()
     pos = low.find(key.lower())
-    # блок результата: от начала карточки результата до ника/кнопки «Открыть заявку»
-    start = max(0, low.rfind("проверить другой код", 0, pos if pos >= 0 else len(low)))
-    block = text[start:start + 600] if start else text[:600]
-    lines = block.split("\n")
-    # карточка: [товар, статус, описание, «Активационный код», КЛЮЧ, …]
+    lines = text.split("\n")
+    # карточка результата: [товар, статус, описание, «Активационный код / Activation code», КЛЮЧ, …].
+    # Над формой ввода тоже есть «Activation code» + ключ — берём последнее такое место, где выше есть статус.
+    label = None
+    for i, ln in enumerate(lines[:-1]):
+        if ln.lower().startswith(_LABELS) and lines[i + 1].strip().lower() == key.lower():
+            before = " ".join(lines[max(0, i - 3):i]).lower()
+            if "check another code" in before or "проверить другой код" in before:
+                continue          # это поле формы, а не результат
+            label = i
     status, desc = "", ""
-    label = next((i for i, ln in enumerate(lines) if ln.lower().startswith("активационный код")), None)
     if label is not None:
-        before = [ln for ln in lines[max(0, label - 3):label]]
+        before = lines[max(0, label - 3):label]
         if len(before) == 3:
             status, desc = before[1], before[2]
         elif len(before) == 2:
@@ -74,12 +83,13 @@ def parse(page, key):
         elif before:
             status = before[0]
     nick = None
-    m = re.search(r"Ник игрока\s*\n\s*([^\n]{1,40})", block)
+    tail = "\n".join(lines[label:label + 12]) if label is not None else text
+    m = re.search(_NICK + r"\s*\n\s*([^\n]{1,40})", tail)
     if m:
         nick = m.group(1).strip()
     card = f"{status} {desc}".lower()
-    done = ("начислен" in card or status.lower() in ("готово", "выполнено", "активирован", "активировано")) \
-        and "не начислен" not in card and "не активирован" not in card
+    done = (any(w in card for w in ("начислен", "credited")) or status.lower() in _DONE_WORDS) \
+        and not any(w in card for w in ("не начислен", "не активирован", "not credited", "not activated"))
     snippet = " · ".join(ln for ln in (status, desc) if ln)[:300]
     if not snippet:
         # карточку результата не нашли (сайт поменял страницу) — покажем текст вокруг ключа, чтобы поправить разбор

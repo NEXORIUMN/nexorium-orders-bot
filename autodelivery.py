@@ -71,6 +71,7 @@ import requests
 import fragment_stars
 import g2bulk
 import mzr
+import thank_you
 import packetup
 import byprice
 
@@ -1624,8 +1625,18 @@ def _send_chat(invoice_id, text):
     fn = _hooks.get("send_chat")
     if not fn:
         return
+    thanks = False
+    if text == MSG_DONE:
+        # для отдельных карточек — своё сообщение после выполнения (thank_you.py)
+        alt = thank_you.done_text(invoice_id, (_get_record(invoice_id) or {}).get("product_id"))
+        if alt == "":
+            return          # уже отправлено
+        if alt:
+            text, thanks = alt, True
     try:
         fn(invoice_id, text)
+        if thanks:
+            thank_you.mark(invoice_id, sent="auto")
     except Exception as e:
         _notify(f"⚠️ Заказ {invoice_id}: не смог написать покупателю в чат GGSel: {_hide(e)[:200]}")
 

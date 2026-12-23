@@ -48,6 +48,7 @@ import review_promo
 import ggsel_cabinet
 import pending
 import stats
+import thank_you
 
 print = functools.partial(print, flush=True)  # чтобы логи появлялись сразу
 
@@ -479,6 +480,12 @@ def main():
                   get_order_info=get_order_info, notify=notify, hide=hide, money=money,
                   seen_ids=seen)
     stats.setup()
+    try:
+        thank_you.setup(config=(autodelivery._config or {}).get("thank_you"), send_chat=send_chat,
+                        get_order_info=get_order_info, load_log=pending._load_log,
+                        status_of=lambda info: pending.classify(pending._raw_status(info)), hide=hide)
+    except Exception as e:
+        print("Благодарность после выполнения: не запустилась", hide(e)[:200])
 
     print("Работаю.")
     delay = BACKOFF_START

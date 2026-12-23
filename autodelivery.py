@@ -4570,10 +4570,10 @@ def _activation_watch_once():
         product = _config.get("ggsel_products", {}).get(rec.get("config_key") or rec.get("product_id", "")) or {}
         nick = next((r.get("nick") for r in results if r.get("nick")), None)
         title = product.get("activated_title") or product.get("title", "Заказ")
-        _send_chat(inv, MSG_ACTIVATED.format(title=title, nick=f" ({nick})" if nick else ""))
+        # покупателю не пишем: просьба подтвердить заказ уже есть в инструкции, лишний раз не беспокоим
         _set_status(inv, activated=True, watch_keys=None, activated_at=time.time())
         _notify(f"🎮 Заказ {inv}: покупатель активировал ключ — {title} зачислен"
-                + (f" (ник {nick})" if nick else "") + ". Отправил просьбу подтвердить заказ и оставить отзыв.")
+                + (f" (ник {nick})" if nick else "") + ".")
 
 
 def _pup_startup_report():

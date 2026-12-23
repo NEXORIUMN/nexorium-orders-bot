@@ -1034,23 +1034,37 @@ def _mzr_uc_buy(invoice_id, idx, size, player_id):
     return True, None, False
 
 
+MZR_PUBG_PACKS = {"category": r"^\s*pubg\s*mobile\s*$"}   # регион «PUBG Mobile»: Prime, Elite Pass, наборы
+
+
 def _mzr_named_offer(names):
-    """Набор / Prime / Elite Pass в MZR (PUBG Web Purchase или PUBG в прочих играх): ровно один по словам."""
-    pools = [("pubgWeb", mzr.web_offers())]
+    """
+    Набор / Prime / Elite Pass в MZR: регион «PUBG Mobile» (категория), затем PUBG Web Purchase.
+    Ровно один товар по словам названия. -> (kind, оффер) или (None, None).
+    """
+    pools = []
     try:
-        pools.append(("recharge", [o for o in mzr.recharge_offers() if "pubg" in str(o.get("title")).lower()]))
+        kind, packs, err = _mzr_game(MZR_PUBG_PACKS)
+        if not err:
+            pools.append((kind, packs))
     except mzr.MzrError:
         pass
+    try:
+        pools.append(("pubgWeb", mzr.web_offers()))
+    except mzr.MzrError:
+        pass
+    if not pools:
+        raise mzr.MzrError("каталог PUBG в MZR не получен")
     for want in names:
         if not want:
             continue
         w = _g2_words(want)
         if not (w - {"pas", "pack"}):
             continue
-        hits = [(kind, o) for kind, items in pools for o in items
-                if not mzr.uc_amount(o.get("title")) and _g2_words(o.get("title")) == w]
-        if len(hits) == 1:
-            return hits[0]
+        for kind, items in pools:       # первый подходящий регион, внутри — ровно один товар
+            hits = [o for o in items if not mzr.uc_amount(o.get("title")) and _g2_words(o.get("title")) == w]
+            if len(hits) == 1:
+                return kind, hits[0]
     return None, None
 
 

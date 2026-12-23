@@ -634,6 +634,8 @@ def start(sale, info, invoice_id, product_id):
     """Вызывается из main.py для каждого нового заказа. Возвращает True, если заказ взят в работу."""
     if not is_on():
         return False
+    if str(product_id) in {str(x) for x in _config.get("manual_only") or []}:
+        return False   # карточка выполняется вручную: автовыдача не берёт, уходит приветствие с графиком
     prod = (sale or {}).get("product") or {}
     sale_name = str(prod.get("name") or (sale or {}).get("name") or (info or {}).get("name") or "")
     key = str(product_id)

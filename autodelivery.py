@@ -379,6 +379,8 @@ def setup(notify, send_chat, hide, product_data=None, read_chat=None, read_chat_
     # частоту запросов), а заказы ждать не должны
     threading.Thread(target=_startup_announce_safe, args=(notify,), name="startup-report", daemon=True).start()
     _resume_unfinished()
+    if FRAG_WATCH and fragment_stars.configured():
+        threading.Thread(target=_frag_watch_loop, daemon=True).start()
     try:
         _resume_frag_rechecks()
     except Exception as e:
@@ -1952,6 +1954,92 @@ def stars_check(hours=24):
     return "\n".join(lines)
 
 
+FRAG_WATCH = os.getenv("FRAGMENT_WATCH", "1").strip().lower() not in ("0", "off", "false", "no")
+FRAG_WATCH_HOURS = 48
+FRAG_WATCH_EVERY = 180
+_close_lock = threading.Lock()
+
+
+def _frag_close(inv, how):
+    """Закрыть оплаченный заказ звёзд: один раз, даже если его нашли два потока."""
+    with _close_lock:
+        rec = _get_record(inv) or {}
+        if rec.get("status") == "done":
+            return False
+        _set_status(inv, status="done", fragment_stage="done", error=None, frag_confirmed=how)
+    _cost_add(inv, "stars", rec.get("frag_usd"), "Fragment")
+    _send_chat(inv, MSG_DONE)
+    return True
+
+
+def frag_watch_once(report=False):
+    """
+    Сверяет оплаченные, но не подтверждённые заказы звёзд с историей Fragment (по нику, количеству и времени)
+    и закрывает найденные: пишет покупателю «готово». Ничего не покупает.
+    """
+    if _config is None:
+        load_config()
+    now = time.time()
+    with _lock:
+        state = _load_state()
+    wait, done_frag = [], []
+    for inv, rec in state.items():
+        product = _config.get("ggsel_products", {}).get(rec.get("config_key") or rec.get("product_id", "")) or {}
+        if product.get("kind") != "tg_stars" or not rec.get("player_id"):
+            continue
+        t0 = float(rec.get("ts") or 0)
+        if now - t0 > FRAG_WATCH_HOURS * 3600:
+            continue
+        user = str(rec["player_id"]).lower().lstrip("@")
+        amount = int(rec.get("amount") or 0)
+        if rec.get("status") == "done":
+            if rec.get("route") != "epinby":
+                done_frag.append((t0, user, amount))
+        elif rec.get("fragment_stage") in ("sent", "unknown", "paying"):
+            wait.append((t0, inv, user, amount, rec))
+    if not wait:
+        return "✅ Неподтверждённых оплат Fragment нет." if report else None
+    rows = fragment_stars.history_rows()
+    if rows is None:
+        return (f"⏳ История Fragment пока не открывается — проверю позже. Ждут подтверждения: {len(wait)}"
+                if report else None)
+    used = set()
+    def take(user, amount, t0):
+        for i, (u, a, t) in sorted(enumerate(rows), key=lambda x: x[1][2]):
+            if i not in used and u == user and a == amount and t >= t0 - 600:
+                used.add(i)
+                return t
+        return None
+    for t0, user, amount in sorted(done_frag):      # уже закрытые заказы «съедают» свои строки
+        take(user, amount, t0)
+    closed, left = [], []
+    for t0, inv, user, amount, rec in sorted(wait):
+        t = take(user, amount, t0)
+        if t is not None:
+            if _frag_close(inv, "история"):
+                closed.append(f"{inv} ({amount} ⭐ → @{user})")
+        else:
+            left.append(f"{inv} ({amount} ⭐ → @{user}, {int((now - t0) // 60)} мин)")
+    if closed:
+        _notify(f"✅ Fragment подтвердил по истории {len(closed)} заказ(ов), покупателям написал «готово»:\n"
+                + "\n".join("• " + c for c in closed[:60]) + fragment_stars.balance_line())
+    if report:
+        return (f"Найдено в истории и закрыто: {len(closed)}\n"
+                + (f"Пока не нашёл в истории ({len(left)}):\n" + "\n".join("• " + x for x in left[:80])
+                   if left else "Все оплаченные заказы подтверждены."))
+    return None
+
+
+def _frag_watch_loop():
+    time.sleep(60)
+    while True:
+        try:
+            frag_watch_once()
+        except Exception as e:
+            print("Наблюдатель Fragment:", _hide(e)[:200])
+        time.sleep(FRAG_WATCH_EVERY)
+
+
 FRAG_RECHECK_HOURS = 2
 FRAG_RECHECK_EVERY = 120
 _frag_watch = set()
@@ -1980,9 +2068,8 @@ def _frag_recheck_loop(invoice_id):
             if rec.get("status") == "done" or rec.get("fragment_stage") != "sent":
                 return          # закрыли вручную или командой
             if fragment_stars.recheck(username, amount, before):
-                _set_status(invoice_id, status="done", fragment_stage="done", error=None)
-                _cost_add(invoice_id, "stars", rec.get("frag_usd"), "Fragment")
-                _send_chat(invoice_id, MSG_DONE)
+                if not _frag_close(invoice_id, "повторная проверка"):
+                    return
                 mins = int((time.time() - started) // 60)
                 _notify(f"✅ Заказ {invoice_id}: Fragment подтвердил {amount} ⭐ → {username} "
                         f"(через {mins} мин после оплаты). Покупателю написал."
@@ -2033,9 +2120,9 @@ def _deliver_stars_fragment(invoice_id, username, amount, force=False):
     cost = _gram(r.get("gram")) + (f" ≈ ${r['usd']}" if r.get("usd") is not None else "")
 
     if status == "done":
-        _set_status(invoice_id, status="done", fragment_stage="done")
-        _cost_add(invoice_id, "stars", r.get("usd"), "Fragment")
-        _send_chat(invoice_id, MSG_DONE)
+        _set_status(invoice_id, frag_usd=r.get("usd"))
+        if not _frag_close(invoice_id, "сразу"):
+            return True     # уже закрыл наблюдатель по истории
         note = "\n(Fragment подтвердил через историю покупок)" if r.get("via_history") else ""
         _notify(f"✅ Заказ {invoice_id} выдан через Fragment: {amount} ⭐ → {username} ({cost})."
                 + note + _profit_line(invoice_id) + fragment_stars.balance_line())
@@ -2046,6 +2133,17 @@ def _deliver_stars_fragment(invoice_id, username, amount, force=False):
         _send_error_chat(invoice_id, MSG_BAD_USERNAME.format(username=username))
         _notify(f"⚠️ Заказ {invoice_id}: Fragment не нашёл Telegram {username}. "
                 f"Покупателю не писал, выдайте вручную.")
+        return True
+
+    if status in ("unconfirmed", "unknown") and FRAG_WATCH:
+        # оплата ушла (или могла уйти), Fragment задерживает подтверждение: наблюдатель сам найдёт покупку
+        # в истории Fragment и напишет покупателю. EpinBy не трогаем (дубль).
+        _set_status(invoice_id, status="manual", fragment_stage="sent" if status == "unconfirmed" else "unknown",
+                    frag_paid_at=time.time(), frag_usd=r.get("usd"),
+                    error="Fragment ещё не подтвердил — бот проверяет историю")
+        _notify(f"⏳ Заказ {invoice_id}: {amount} ⭐ для {username} оплачены ({cost}), Fragment пока не подтвердил. "
+                f"Бот сам проверяет историю Fragment и напишет покупателю, как только звёзды появятся "
+                f"(до {FRAG_WATCH_HOURS} ч). Вручную не выдавайте.")
         return True
 
     if status == "unconfirmed" and r.get("before") is not None:

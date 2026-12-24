@@ -873,6 +873,7 @@ HELP = (
     "/stuck — невыданные заказы автовыдачи за сутки и причина (/stuck 48 — за 48 ч)\n"
     "/stuck fix — то же и повторная выдача звёзд через Fragment, где это безопасно\n"
     "/starscheck — невыданные заказы звёзд: уходила ли оплата и есть ли покупка в истории Fragment (ничего не покупает)\n"
+    "/starscheck fix — сверить оплаченные заказы с историей Fragment сейчас и написать покупателям «готово» (ничего не покупает)\n"
     "/stats — статистика продаж: выбор товара и периода (3 дня, неделя, 2 недели, месяц) кнопками\n"
     "/stats 105391677 7 — товар по номеру карточки за 7 дней; /stats crew — поиск по названию; "
     "/stats все 30 — все товары за месяц\n"
@@ -1279,7 +1280,10 @@ def _handle_message(msg):
             import autodelivery
             m = re.search(r"\d+", args)
             try:
-                text = autodelivery.stars_check(min(int(m.group(0)), 168) if m else 24)
+                if "fix" in args.lower() or "закрыть" in args.lower():
+                    text = autodelivery.frag_watch_once(report=True)
+                else:
+                    text = autodelivery.stars_check(min(int(m.group(0)), 168) if m else 24)
             except Exception as e:
                 text = f"❌ /starscheck: ошибка {_hide(e)[:200]}"
             for i in range(0, len(text), 3800):

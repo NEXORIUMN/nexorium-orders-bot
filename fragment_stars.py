@@ -366,6 +366,24 @@ async def _wait_history(client, username, amount, before):
     return False
 
 
+def history_rows():
+    """Покупки звёзд из истории Fragment: [(username без @ в нижнем регистре, звёзд, время unix)] или None."""
+    async def go():
+        return await (await _get_client()).get_stars_history()
+    try:
+        rows = _run(go(), timeout=120)
+    except Exception as e:
+        print("История Fragment не получена:", _reason(e))
+        return None
+    out = []
+    for h in rows:
+        try:
+            out.append((str(h.username or "").lower().lstrip("@"), int(h.stars), h.date.timestamp()))
+        except Exception:
+            continue
+    return out
+
+
 def recheck(username, amount, before):
     """Появилась ли покупка в истории Fragment: True / False / None (история не получена)."""
     async def go():

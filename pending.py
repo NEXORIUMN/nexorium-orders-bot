@@ -74,6 +74,7 @@ COMMANDS_G2GAME = ("g2game",)
 COMMANDS_BPA = ("bpa", "byprice")
 COMMANDS_STATS = ("stats", "stat", "стат", "статистика")
 COMMANDS_AUTO = ("auto", "авто")
+COMMANDS_STUCK = ("stuck", "невыданные")
 
 
 def _chat_text(inv):
@@ -868,6 +869,8 @@ HELP = (
     "/pending 7 — за последние 7 дней\n"
     "/order 12345678 — статус одного заказа\n"
     "/auto 12345678 — запустить автовыдачу по заказу, если она не запустилась (повторно не выдаёт)\n"
+    "/stuck — невыданные заказы автовыдачи за сутки и причина (/stuck 48 — за 48 ч)\n"
+    "/stuck fix — то же и повторная выдача звёзд через Fragment, где это безопасно\n"
     "/stats — статистика продаж: выбор товара и периода (3 дня, неделя, 2 недели, месяц) кнопками\n"
     "/stats 105391677 7 — товар по номеру карточки за 7 дней; /stats crew — поиск по названию; "
     "/stats все 30 — все товары за месяц\n"
@@ -1064,7 +1067,7 @@ def _handle_message(msg):
              or cmd in COMMANDS_EPORDER or cmd in COMMANDS_STOCK or cmd in COMMANDS_STOCKADD
              or cmd in COMMANDS_STOCKDEL or cmd in COMMANDS_TOSTOCK or cmd in COMMANDS_PROMO or cmd in COMMANDS_CREW
              or cmd in COMMANDS_G2 or cmd in COMMANDS_G2GAME or cmd in COMMANDS_BPA
-             or cmd in COMMANDS_STATS or cmd in COMMANDS_AUTO or cmd in ("start", "help"))
+             or cmd in COMMANDS_STATS or cmd in COMMANDS_AUTO or cmd in COMMANDS_STUCK or cmd in ("start", "help"))
     if not known:
         return
     if not _allowed(chat, user):
@@ -1268,6 +1271,19 @@ def _handle_message(msg):
                 text = f"❌ /crew: ошибка {_hide(e)[:200]}"
             _send(chat_id, html.escape(text), reply_to=msg.get("message_id"))
         threading.Thread(target=work_crew, daemon=True).start()
+        return
+    if cmd in COMMANDS_STUCK:
+        def work_stuck():
+            import autodelivery
+            a = args.lower()
+            hours = int(re.search(r"\d+", a).group(0)) if re.search(r"\d+", a) else 24
+            try:
+                text = autodelivery.stuck_report(min(hours, 168), fix=("fix" in a or "выдать" in a))
+            except Exception as e:
+                text = f"❌ /stuck: ошибка {_hide(e)[:200]}"
+            for i in range(0, len(text), 3800):
+                _send(chat_id, html.escape(text[i:i + 3800]), reply_to=msg.get("message_id"))
+        threading.Thread(target=work_stuck, daemon=True).start()
         return
     if cmd in COMMANDS_AUTO:
         def work_auto():

@@ -1867,6 +1867,48 @@ def retry_stars(invoice_id):
     return f"⏳ Заказ {invoice_id}: покупаю {amount} ⭐ для {username} через Fragment. Итог пришлю сюда."
 
 
+def stuck_report(hours=24, fix=False):
+    """
+    /stuck — заказы автовыдачи за последние hours часов, которые не выданы (с причиной).
+    /stuck fix — то же, и звёзды повторно выдаются через Fragment там, где это безопасно
+    (те же проверки, что у /stars: если оплата уже могла уйти — не покупаем).
+    """
+    if _config is None:
+        load_config()
+    now = time.time()
+    with _lock:
+        state = _load_state()
+    rows, fixed = [], []
+    for inv, rec in sorted(state.items(), key=lambda kv: kv[1].get("ts", 0)):
+        if now - float(rec.get("ts") or 0) > hours * 3600:
+            continue
+        status = rec.get("status")
+        if status in ("done", "dry_run", None):
+            continue
+        product = _config.get("ggsel_products", {}).get(rec.get("config_key") or rec.get("product_id", "")) or {}
+        kind = product.get("kind")
+        what = product.get("title") or rec.get("product_id") or "?"
+        if kind == "tg_stars":
+            what = f"{rec.get('amount') or '?'} ⭐ → {rec.get('player_id') or '?'}"
+        age = int((now - float(rec.get("ts") or now)) // 60)
+        line = (f"• {inv} — {what}: {status}"
+                + (f", Fragment: {rec.get('fragment_stage')}" if rec.get("fragment_stage") else "")
+                + (f" ({str(rec.get('error'))[:120]})" if rec.get("error") else "") + f", {age} мин назад")
+        if fix and kind == "tg_stars":
+            stage = rec.get("fragment_stage")
+            if status in ("new", "in_progress") and age >= 15 and stage in (None, "start"):
+                # завис до оплаты (например, после перезапуска) — деньги не уходили, можно повторить
+                _set_status(inv, status="manual", error="завис до оплаты, повтор /stuck fix")
+            line += "\n   → " + retry_stars(inv)
+            fixed.append(inv)
+        rows.append(line)
+    if not rows:
+        return f"✅ За последние {hours} ч невыданных заказов автовыдачи нет."
+    head = f"Невыданные заказы автовыдачи за {hours} ч: {len(rows)}"
+    tail = "" if fix else "\n\nПовторить выдачу звёзд (где безопасно): /stuck fix"
+    return head + "\n" + "\n".join(rows) + tail
+
+
 def _retry_stars_safe(invoice_id, username, amount):
     try:
         _deliver_stars_fragment(invoice_id, username, amount, force=True)

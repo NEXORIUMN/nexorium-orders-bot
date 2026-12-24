@@ -440,23 +440,33 @@ async def _buy(username, amount, on_paying, compare_usd, stage):
     return {**res, "status": "unconfirmed"}
 
 
-def buy(username, amount, on_paying, compare_usd=None):
+QUEUE_WAIT = float(os.getenv("FRAGMENT_QUEUE_WAIT", "60") or 60)   # сек ждём, пока Fragment занят другой покупкой
+
+
+def buy(username, amount, on_paying, compare_usd=None, queue_wait=None):
     """
     Покупка amount звёзд для username. on_paying(msg_hash) вызывается прямо перед отправкой денег.
     status: done | bad_username | skip (денег не тратили — можно через EpinBy) |
             unconfirmed (оплачено, Fragment не подтвердил) | unknown (непонятно, ушли ли деньги).
     """
     stage = {"msg": None}
-    with _buy_lock:
-        try:
-            return _run(_buy(username, amount, on_paying, compare_usd, stage), timeout=BUY_TIMEOUT)
-        except concurrent.futures.TimeoutError:
-            return {"status": "unknown", "msg_hash": stage["msg"], "username": username, "amount": amount,
-                    "error": "Fragment не ответил вовремя"}
-        except Exception as e:
-            status = "unknown" if stage["msg"] else "skip"
-            return {"status": status, "msg_hash": stage["msg"], "username": username, "amount": amount,
-                    "error": _reason(e)}
+    # покупки через Fragment идут строго по одной (один кошелёк). Если очередь занята — не ждём часами,
+    # а отдаём заказ EpinBy: денег ещё не тратили, дубля быть не может
+    wait = QUEUE_WAIT if queue_wait is None else queue_wait
+    if not _buy_lock.acquire(timeout=wait if wait >= 0 else -1):
+        return {"status": "skip", "username": username, "amount": amount, "busy": True,
+                "error": "Fragment занят другой покупкой"}
+    try:
+        return _run(_buy(username, amount, on_paying, compare_usd, stage), timeout=BUY_TIMEOUT)
+    except concurrent.futures.TimeoutError:
+        return {"status": "unknown", "msg_hash": stage["msg"], "username": username, "amount": amount,
+                "error": "Fragment не ответил вовремя"}
+    except Exception as e:
+        status = "unknown" if stage["msg"] else "skip"
+        return {"status": status, "msg_hash": stage["msg"], "username": username, "amount": amount,
+                "error": _reason(e)}
+    finally:
+        _buy_lock.release()
 
 
 # ---------------------------------------------------------------- отчёт при запуске

@@ -1927,7 +1927,8 @@ def _deliver_stars_fragment(invoice_id, username, amount, force=False):
         _set_status(invoice_id, fragment_stage="paying", fragment_msg=msg_hash)
 
     compare = _epinby_stars_price(amount) if fragment_stars.CHEAPEST and not force else None
-    r = fragment_stars.buy(username, amount, on_paying, compare_usd=compare)
+    # /stars и /stuck fix ждут очередь Fragment до 30 минут, обычный заказ — недолго, потом EpinBy
+    r = fragment_stars.buy(username, amount, on_paying, compare_usd=compare, queue_wait=1800 if force else None)
     status = r.get("status")
     cost = _gram(r.get("gram")) + (f" ≈ ${r['usd']}" if r.get("usd") is not None else "")
 
@@ -1965,7 +1966,7 @@ def _deliver_stars_fragment(invoice_id, username, amount, force=False):
 
     # денег не тратили — выдаём через EpinBy
     _set_status(invoice_id, route="epinby", fragment_stage="skipped")
-    icon = "ℹ️" if r.get("cheaper") else "⚠️"
+    icon = "ℹ️" if r.get("cheaper") or r.get("busy") else "⚠️"
     _notify(f"{icon} Заказ {invoice_id}: Fragment — {r.get('error')}. Выдаю через EpinBy.")
     return False
 

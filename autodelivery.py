@@ -1972,6 +1972,28 @@ def _frag_close(inv, how):
     return True
 
 
+MSG_FRAG_WAIT = (
+    "Здравствуйте, заказ полностью оплачен, проблемы на стороне телеграм из за большого количества спроса "
+    "на пополнение, давайте подождем, не переживайте, звезды зачислятся в полном объеме"
+)
+FRAG_WAIT_NOTICE_AFTER = 180      # сек после оплаты без подтверждения
+
+
+def _frag_wait_notice_later(invoice_id):
+    """Если через 3 минуты после оплаты Fragment не подтвердил — один раз успокаиваем покупателя."""
+    def run():
+        time.sleep(FRAG_WAIT_NOTICE_AFTER)
+        with _close_lock:
+            rec = _get_record(invoice_id) or {}
+            if (rec.get("status") == "done" or rec.get("frag_wait_msg")
+                    or rec.get("fragment_stage") not in ("paying", "sent")):
+                return
+            _set_status(invoice_id, frag_wait_msg=time.time())
+        _send_chat(invoice_id, MSG_FRAG_WAIT)
+        print(f"Заказ {invoice_id}: покупателю отправлено «оплачено, ждём Telegram»")
+    threading.Thread(target=run, daemon=True).start()
+
+
 def frag_watch_once(report=False):
     """
     Сверяет оплаченные, но не подтверждённые заказы звёзд с историей Fragment (по нику, количеству и времени)
@@ -2111,7 +2133,8 @@ def _deliver_stars_fragment(invoice_id, username, amount, force=False):
 
     def on_paying(msg_hash):
         # пишется до отправки денег: после перезапуска бот увидит, что оплата могла уйти
-        _set_status(invoice_id, fragment_stage="paying", fragment_msg=msg_hash)
+        _set_status(invoice_id, fragment_stage="paying", fragment_msg=msg_hash, frag_paid_at=time.time())
+        _frag_wait_notice_later(invoice_id)
 
     compare = _epinby_stars_price(amount) if fragment_stars.CHEAPEST and not force else None
     # /stars и /stuck fix ждут очередь Fragment до 30 минут, обычный заказ — недолго, потом EpinBy

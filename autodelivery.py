@@ -1896,9 +1896,7 @@ def stuck_report(hours=24, fix=False):
                 + (f" ({str(rec.get('error'))[:120]})" if rec.get("error") else "") + f", {age} мин назад")
         if fix and kind == "tg_stars":
             stage = rec.get("fragment_stage")
-            if status in ("new", "in_progress") and age >= 15 and stage in (None, "start"):
-                # завис до оплаты (например, после перезапуска) — деньги не уходили, можно повторить
-                _set_status(inv, status="manual", error="завис до оплаты, повтор /stuck fix")
+            # заказы «в работе» не трогаем: их ведёт свой поток, второй запуск = риск двойной оплаты
             line += "\n   → " + retry_stars(inv)
             fixed.append(inv)
         rows.append(line)
@@ -1907,6 +1905,47 @@ def stuck_report(hours=24, fix=False):
     head = f"Невыданные заказы автовыдачи за {hours} ч: {len(rows)}"
     tail = "" if fix else "\n\nПовторить выдачу звёзд (где безопасно): /stuck fix"
     return head + "\n" + "\n".join(rows) + tail
+
+
+def stars_check(hours=24):
+    """
+    /starscheck — по каждому невыданному заказу звёзд: была ли оплата и есть ли покупка в истории Fragment.
+    Ничего не покупает.
+    """
+    if _config is None:
+        load_config()
+    now = time.time()
+    with _lock:
+        state = _load_state()
+    orders = []
+    for inv, rec in state.items():
+        product = _config.get("ggsel_products", {}).get(rec.get("config_key") or rec.get("product_id", "")) or {}
+        if product.get("kind") != "tg_stars" or rec.get("status") in ("done", "dry_run", None):
+            continue
+        if now - float(rec.get("ts") or 0) > hours * 3600 or not rec.get("player_id"):
+            continue
+        orders.append((inv, rec))
+    if not orders:
+        return f"✅ Невыданных заказов звёзд за {hours} ч нет."
+    hist = fragment_stars.history_matches({(r["player_id"], int(r.get("amount") or 0)) for _, r in orders}) \
+        if fragment_stars.configured() else None
+    lines = [f"⭐ Невыданные заказы звёзд за {hours} ч: {len(orders)}"]
+    for inv, r in sorted(orders, key=lambda kv: kv[1].get("ts", 0)):
+        u, a, stage = r["player_id"], int(r.get("amount") or 0), r.get("fragment_stage")
+        paid = stage in ("paying", "sent", "unknown")
+        if hist is None:
+            h = "история Fragment не получена"
+        else:
+            n = hist.get((u, a), 0)
+            h = f"в истории Fragment: {n} покуп. {a} ⭐ для {u}" if n else "в истории Fragment нет"
+        if paid:
+            verdict = "⚠️ оплата могла уйти — " + ("скорее всего ВЫДАНО, повторно не выдавайте" if hist and hist.get((u, a)) else "проверьте кошелёк")
+        elif r.get("route") == "epinby":
+            verdict = "через EpinBy (оплата Fragment не уходила)"
+        else:
+            verdict = "оплата не уходила — можно выдавать"
+        lines.append(f"• {inv} — {a} ⭐ → {u}: {r.get('status')}, этап {stage or '—'}; {h}. {verdict}")
+    return "\n".join(lines)
 
 
 def _retry_stars_safe(invoice_id, username, amount):

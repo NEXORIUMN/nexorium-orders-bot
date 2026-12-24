@@ -26,6 +26,7 @@ EpinBy дешевле), заказ уходит в EpinBy. Если транза
 
 import asyncio
 import concurrent.futures
+import contextvars
 import functools
 import json
 import os
@@ -149,7 +150,27 @@ def _hide(text):
 
 _loop = None
 _loop_lock = threading.Lock()
-_buy_lock = threading.Lock()   # одна покупка за раз (seqno кошелька)
+_buy_lock = threading.Lock()   # одна покупка за раз (seqno кошелька) — режим FRAGMENT_PARALLEL=0
+
+# Параллельные покупки (FRAGMENT_PARALLEL=1, по умолчанию): pyfragment сам выстраивает в очередь только подпись
+# и отправку платежа (seqno кошелька), а ожидание подтверждения Fragment идёт одновременно для всех покупок.
+PARALLEL = os.getenv("FRAGMENT_PARALLEL", "1").strip().lower() not in ("0", "off", "false", "no")
+MAX_PARALLEL = max(1, int(os.getenv("FRAGMENT_MAX_PARALLEL", "4") or 4))
+_slots = threading.BoundedSemaphore(MAX_PARALLEL)
+_same_lock = threading.Lock()
+_same = {}                     # (получатель, количество) -> Lock: такие покупки по одной, чтобы не путать историю
+_money_lock = threading.Lock()
+_reserved = {"gram": Decimal(0), "usd": Decimal(0)}   # деньги покупок, которые ещё идут
+_cur_hook = contextvars.ContextVar("fragment_paying_hook", default=None)
+
+
+async def _dispatch_hook(intent):
+    """Общий хук клиента: находит, какой покупке принадлежит платёж (pyfragment вызывает его в её контексте)."""
+    hook = _cur_hook.get()
+    if hook is None:
+        # не знаем, чей это платёж, — не платим (ошибка хука отменяет отправку денег)
+        raise RuntimeError("платёж без заказа — отменён")
+    await hook(intent)
 _client = None
 _wallet = None                 # (версия, тип фразы)
 _address = None                # адрес кошелька UQ...
@@ -178,7 +199,7 @@ def _new_client(version, mnemonic_type):
     from pyfragment import FragmentClient
     return FragmentClient(seed=SEED, api_key=API_KEY, cookies=COOKIES, wallet_version=version,
                           mnemonic_type=mnemonic_type or None, api_provider="toncenter",
-                          confirm_timeout=CONFIRM_WAIT)
+                          confirm_timeout=CONFIRM_WAIT, on_transfer_prepared=_dispatch_hook)
 
 
 class SetupError(Exception):
@@ -375,11 +396,20 @@ async def _quote(username, amount):
 
 def quote(username, amount):
     """Всё, кроме оплаты. {"ok": True, gram, usd, to_pay, gram_balance, ...} или {"ok": False, "error"}."""
-    with _buy_lock:
+    lock = _NoLock() if PARALLEL else _buy_lock
+    with lock:
         try:
             return _run(_quote(username, amount), timeout=180)
         except Exception as e:
             return {"ok": False, "error": _reason(e)}
+
+
+class _NoLock:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
 
 
 # ---------------------------------------------------------------- покупка
@@ -402,31 +432,41 @@ async def _buy(username, amount, on_paying, compare_usd, stage):
     except Exception as e:
         return {**res, "error": _reason(e)}
     res.update(gram=gram, usd=usd)
-    short = _enough(gram_bal, usdt_bal, gram, usd)
-    if short:
-        return {**res, "error": "не хватает денег: " + short, "low_funds": True}
     if CHEAPEST and compare_usd is not None and usd is not None and Decimal(str(compare_usd)) < usd:
         return {**res, "error": f"EpinBy дешевле (${compare_usd} против ≈${usd} на Fragment)", "cheaper": True}
-
-    before = await _history_count(client, username, amount)
-
-    async def hook(intent):
-        # вызывается после подписи, перед отправкой: сначала записываем, потом платим
-        on_paying(intent.msg_hash)
-        stage["msg"] = intent.msg_hash
-
-    client.on_transfer_prepared = hook
+    # деньги, уже занятые другими идущими покупками, считаем потраченными — чтобы не уйти в минус
+    need_gram, need_usd = Decimal(str(gram or 0)), Decimal(str(usd or 0))
+    with _money_lock:
+        short = _enough(gram_bal - _reserved["gram"],
+                        (usdt_bal - _reserved["usd"]) if usdt_bal is not None else None, gram, usd)
+        if short:
+            return {**res, "error": "не хватает денег: " + short, "low_funds": True}
+        _reserved["gram"] += need_gram
+        _reserved["usd"] += need_usd
     try:
-        result = await client.purchase_stars(username, amount, show_sender=SHOW_SENDER,
-                                             payment_method=_pay_method())
-    except Exception as e:
-        if stage.get("msg"):
-            return {**res, "status": "unknown", "msg_hash": stage["msg"], "error": _reason(e)}
-        if isinstance(e, UserNotFoundError):
-            return {**res, "status": "bad_username", "error": "получатель не найден на Fragment"}
-        return {**res, "error": _reason(e)}
+        before = await _history_count(client, username, amount)
+
+        async def hook(intent):
+            # вызывается после подписи, перед отправкой: сначала записываем, потом платим
+            on_paying(intent.msg_hash)
+            stage["msg"] = intent.msg_hash
+
+        token = _cur_hook.set(hook)
+        try:
+            result = await client.purchase_stars(username, amount, show_sender=SHOW_SENDER,
+                                                 payment_method=_pay_method())
+        except Exception as e:
+            if stage.get("msg"):
+                return {**res, "status": "unknown", "msg_hash": stage["msg"], "error": _reason(e)}
+            if isinstance(e, UserNotFoundError):
+                return {**res, "status": "bad_username", "error": "получатель не найден на Fragment"}
+            return {**res, "error": _reason(e)}
+        finally:
+            _cur_hook.reset(token)
     finally:
-        client.on_transfer_prepared = None
+        with _money_lock:
+            _reserved["gram"] -= need_gram
+            _reserved["usd"] -= need_usd
 
     res.update(msg_hash=result.transaction_id)
     try:
@@ -453,9 +493,22 @@ def buy(username, amount, on_paying, compare_usd=None, queue_wait=None):
     # покупки через Fragment идут строго по одной (один кошелёк). Если очередь занята — не ждём часами,
     # а отдаём заказ EpinBy: денег ещё не тратили, дубля быть не может
     wait = QUEUE_WAIT if queue_wait is None else queue_wait
-    if not _buy_lock.acquire(timeout=wait if wait >= 0 else -1):
-        return {"status": "skip", "username": username, "amount": amount, "busy": True,
-                "error": "Fragment занят другой покупкой"}
+    deadline = time.monotonic() + wait
+    if PARALLEL:
+        with _same_lock:
+            same = _same.setdefault((str(username).lower().lstrip("@"), int(amount)), threading.Lock())
+        locks = [same, _slots]    # сначала «такой же заказ», потом общий лимит одновременных покупок
+    else:
+        locks = [_buy_lock]
+    taken = []
+    for lk in locks:
+        left = max(0.0, deadline - time.monotonic())
+        if not lk.acquire(timeout=left):
+            for t in reversed(taken):
+                t.release()
+            return {"status": "skip", "username": username, "amount": amount, "busy": True,
+                    "error": "Fragment занят другими покупками"}
+        taken.append(lk)
     try:
         return _run(_buy(username, amount, on_paying, compare_usd, stage), timeout=BUY_TIMEOUT)
     except concurrent.futures.TimeoutError:
@@ -466,7 +519,25 @@ def buy(username, amount, on_paying, compare_usd=None, queue_wait=None):
         return {"status": status, "msg_hash": stage["msg"], "username": username, "amount": amount,
                 "error": _reason(e)}
     finally:
-        _buy_lock.release()
+        for t in reversed(taken):
+            t.release()
+
+
+async def _history_all(client):
+    return await client.get_stars_history()
+
+
+def history_matches(pairs):
+    """{(username, amount): сколько таких покупок в истории Fragment} или None, если история не получена."""
+    try:
+        history = _run(_history_all_with_client(), timeout=120)
+    except Exception:
+        return None
+    return {(u, a): sum(1 for h in history if _same_user(h.username, u) and h.stars == a) for u, a in pairs}
+
+
+async def _history_all_with_client():
+    return await _history_all(await _get_client())
 
 
 # ---------------------------------------------------------------- отчёт при запуске
@@ -524,6 +595,8 @@ def startup_report(global_dry_run):
     except Exception as e:
         return f"⭐ Fragment: {mode}\n⚠️ Проверка не удалась: {_reason(e)}"
     text = f"⭐ Fragment: {mode}\nКошелёк: {wallet_label()}" + _balance_text(gram_bal, usdt_bal)
+    text += (f"\nПокупки: параллельно, до {MAX_PARALLEL} одновременно (FRAGMENT_PARALLEL=1)" if PARALLEL
+             else "\nПокупки: по одной (FRAGMENT_PARALLEL=0)")
     if state and str(state).lower() not in ("active",):
         text += f"\nСостояние кошелька: {state} (активируется при первой оплате)"
     text += "\nВход на Fragment: " + ("✅" if not login_error else f"❌ {login_error}")

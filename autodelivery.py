@@ -379,6 +379,10 @@ def setup(notify, send_chat, hide, product_data=None, read_chat=None, read_chat_
     # частоту запросов), а заказы ждать не должны
     threading.Thread(target=_startup_announce_safe, args=(notify,), name="startup-report", daemon=True).start()
     _resume_unfinished()
+    try:
+        _resume_frag_rechecks()
+    except Exception as e:
+        print("Проверка подтверждений Fragment не возобновилась:", _hide(e)[:150])
     threading.Thread(target=_stock_import_safe, name="stock-import", daemon=True).start()
     threading.Thread(target=_buyer_watch_loop, name="buyer-watch", daemon=True).start()
 
@@ -1948,6 +1952,63 @@ def stars_check(hours=24):
     return "\n".join(lines)
 
 
+FRAG_RECHECK_HOURS = 2
+FRAG_RECHECK_EVERY = 120
+_frag_watch = set()
+_frag_watch_lock = threading.Lock()
+
+
+def _start_frag_recheck(invoice_id):
+    with _frag_watch_lock:
+        if invoice_id in _frag_watch:
+            return
+        _frag_watch.add(invoice_id)
+    threading.Thread(target=_frag_recheck_loop, args=(invoice_id,), daemon=True).start()
+
+
+def _frag_recheck_loop(invoice_id):
+    """Ждём, пока оплаченная покупка появится в истории Fragment, и закрываем заказ."""
+    try:
+        rec = _get_record(invoice_id) or {}
+        started = float(rec.get("frag_paid_at") or time.time())
+        if not rec.get("frag_paid_at"):
+            _set_status(invoice_id, frag_paid_at=started)
+        username, amount, before = rec.get("player_id"), int(rec.get("amount") or 0), rec.get("frag_before")
+        while time.time() - started < FRAG_RECHECK_HOURS * 3600:
+            time.sleep(FRAG_RECHECK_EVERY)
+            rec = _get_record(invoice_id) or {}
+            if rec.get("status") == "done" or rec.get("fragment_stage") != "sent":
+                return          # закрыли вручную или командой
+            if fragment_stars.recheck(username, amount, before):
+                _set_status(invoice_id, status="done", fragment_stage="done", error=None)
+                _cost_add(invoice_id, "stars", rec.get("frag_usd"), "Fragment")
+                _send_chat(invoice_id, MSG_DONE)
+                mins = int((time.time() - started) // 60)
+                _notify(f"✅ Заказ {invoice_id}: Fragment подтвердил {amount} ⭐ → {username} "
+                        f"(через {mins} мин после оплаты). Покупателю написал."
+                        + _profit_line(invoice_id) + fragment_stars.balance_line())
+                return
+        _notify(f"❗ Заказ {invoice_id}: {amount} ⭐ для {username} — за {FRAG_RECHECK_HOURS} ч покупка так и не "
+                f"появилась в истории Fragment. Проверьте кошелёк ({fragment_stars.wallet_link()}) и "
+                f"fragment.com/stars/history. Повторно не выдавал.")
+    except Exception as e:
+        _notify(f"⚠️ Заказ {invoice_id}: проверка подтверждения Fragment упала: {_hide(e)[:150]}. Проверьте вручную.")
+    finally:
+        with _frag_watch_lock:
+            _frag_watch.discard(invoice_id)
+
+
+def _resume_frag_rechecks():
+    """После перезапуска — продолжаем ждать подтверждения по оплаченным, но не подтверждённым заказам."""
+    with _lock:
+        state = _load_state()
+    for inv, rec in state.items():
+        if (rec.get("fragment_stage") == "sent" and rec.get("frag_before") is not None
+                and rec.get("status") != "done"
+                and time.time() - float(rec.get("frag_paid_at") or rec.get("ts") or 0) < FRAG_RECHECK_HOURS * 3600):
+            _start_frag_recheck(inv)
+
+
 def _retry_stars_safe(invoice_id, username, amount):
     try:
         _deliver_stars_fragment(invoice_id, username, amount, force=True)
@@ -1985,6 +2046,17 @@ def _deliver_stars_fragment(invoice_id, username, amount, force=False):
         _send_error_chat(invoice_id, MSG_BAD_USERNAME.format(username=username))
         _notify(f"⚠️ Заказ {invoice_id}: Fragment не нашёл Telegram {username}. "
                 f"Покупателю не писал, выдайте вручную.")
+        return True
+
+    if status == "unconfirmed" and r.get("before") is not None:
+        # оплата ушла, Fragment задерживает подтверждение: продолжаем сами смотреть историю покупок,
+        # и как только покупка появится — сообщаем покупателю. EpinBy не трогаем (дубль).
+        _set_status(invoice_id, status="manual", fragment_stage="sent", frag_before=int(r["before"]),
+                    frag_usd=r.get("usd"), error="Fragment ещё не подтвердил — бот проверяет историю")
+        _notify(f"⏳ Заказ {invoice_id}: {amount} ⭐ для {username} оплачены ({cost}), Fragment пока не подтвердил. "
+                f"Проверяю историю Fragment каждые 2 минуты до {FRAG_RECHECK_HOURS} ч — как только звёзды "
+                f"появятся, сам напишу покупателю. Вручную не выдавайте.")
+        _start_frag_recheck(invoice_id)
         return True
 
     if status in ("unconfirmed", "unknown"):

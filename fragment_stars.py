@@ -366,6 +366,19 @@ async def _wait_history(client, username, amount, before):
     return False
 
 
+def recheck(username, amount, before):
+    """Появилась ли покупка в истории Fragment: True / False / None (история не получена)."""
+    async def go():
+        return await _history_count(await _get_client(), username, amount)
+    try:
+        count = _run(go(), timeout=90)
+    except Exception:
+        return None
+    if count is None:
+        return None
+    return count > int(before)
+
+
 # ---------------------------------------------------------------- тест без оплаты
 
 async def _quote(username, amount):
@@ -477,7 +490,7 @@ async def _buy(username, amount, on_paying, compare_usd, stage):
         return {**res, "status": "done"}
     if await _wait_history(client, username, amount, before):
         return {**res, "status": "done", "via_history": True}
-    return {**res, "status": "unconfirmed"}
+    return {**res, "status": "unconfirmed", "before": before}
 
 
 QUEUE_WAIT = float(os.getenv("FRAGMENT_QUEUE_WAIT", "60") or 60)   # сек ждём, пока Fragment занят другой покупкой

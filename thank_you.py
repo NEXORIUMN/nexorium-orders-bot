@@ -3,7 +3,7 @@
 
 Как работает:
   * Автовыдача: вместо обычного «Ваш заказ готов!» уходит этот текст.
-  * Ручная выдача: бот каждые ~20 секунд смотрит статус заказов этих карточек у GGSel
+  * Ручная выдача: бот раз в минуту смотрит статус заказов этих карточек у GGSel
     и, как только заказ отмечен доставленным / подтверждён / выполнен, отправляет текст.
   * Каждому заказу — один раз (журнал thanks_sent.json в STATE_DIR).
   * Берутся только заказы, сделанные после включения функции, — старым покупателям не пишем.
@@ -26,11 +26,12 @@ print = functools.partial(print, flush=True)
 STATE_DIR = os.getenv("STATE_DIR", ".").strip() or "."
 STATE_FILE = os.path.join(STATE_DIR, "thanks_sent.json")
 MSK = timezone(timedelta(hours=3))
-CHECK_EVERY = 20           # секунд между проходами
-FRESH_AGE = 2 * 86400      # заказы моложе 2 суток проверяем каждые FRESH_EVERY секунд
-FRESH_EVERY = 20
-OLD_EVERY = 300            # старше — раз в 5 минут, чтобы не нагружать GGSel
-REQUEST_PAUSE = 0.5        # пауза между запросами к GGSel
+CHECK_EVERY = 60           # секунд между проходами
+FRESH_AGE = 86400          # заказы моложе суток проверяем раз в минуту
+FRESH_EVERY = 60
+OLD_EVERY = 1800           # старше — раз в 30 минут
+REQUEST_PAUSE = 2.0        # пауза между запросами к GGSel
+MAX_PER_PASS = 8           # не больше 8 запросов за проход — основной бот важнее
 MAX_AGE = 14 * 86400       # заказы старше — больше не проверяем
 DONE = {"delivered", "confirmed", "completed"}
 DEAD = {"refunded", "cancelled"}
@@ -138,9 +139,11 @@ def _check_once():
     log = _ctx["load_log"]() or {}
     cards = {str(c) for c in _cfg().get("cards") or []}
     now = time.time()
+    budget = MAX_PER_PASS
     with _lock:
         sent = _read()
-    for inv, rec in list(log.items()):
+    # свежие заказы — первыми
+    for inv, rec in sorted(log.items(), key=lambda kv: -float(kv[1].get("added") or 0)):
         if str(rec.get("p") or "") not in cards or inv in sent:
             continue
         added = float(rec.get("added") or 0)
@@ -149,11 +152,14 @@ def _check_once():
         every = FRESH_EVERY if now - added < FRESH_AGE else OLD_EVERY
         if now - _last_check.get(inv, 0) < every:
             continue
+        if budget <= 0:
+            break
+        budget -= 1
         _last_check[inv] = time.time()
         info = _ctx["get_order_info"](inv)
         time.sleep(REQUEST_PAUSE)
         if not info:
-            continue
+            break           # GGSel не ответил — не добиваем его запросами, продолжим в следующий раз
         status = _ctx["status_of"](info)
         if status in DEAD:
             mark(inv, skip=status)

@@ -41,6 +41,8 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 
+import re
+
 import requests
 
 import autodelivery
@@ -153,6 +155,98 @@ def get_order_info(invoice_id):
     except Exception as e:
         print(f"Заказ {invoice_id}: подробности не получены:", hide(e)[:200])
         return None
+
+
+def get_order_info_retry(invoice_id, tries=4):
+    """Подробности заказа с повторами: GGSel иногда отвечает ошибкой или притормаживает."""
+    for attempt in range(tries):
+        info = get_order_info(invoice_id)
+        if info is not None:
+            return info
+        if attempt < tries - 1:
+            time.sleep(3 * 2 ** attempt)      # 3, 6, 12 секунд
+    return None
+
+
+# заказы, по которым GGSel не отдал подробности: автовыдачу запускаем позже, а не отправляем в ручные
+RETRY_FILE = os.path.join(os.getenv("STATE_DIR", ".") or ".", "info_retry.json")
+RETRY_GIVE_UP = 3 * 3600
+
+
+def _retry_load():
+    try:
+        with open(RETRY_FILE, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _retry_save(d):
+    try:
+        tmp = RETRY_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False)
+        os.replace(tmp, RETRY_FILE)
+    except Exception as e:
+        print("Очередь повторов не сохранена:", e)
+
+
+def start_delivery(sale, inv, info, pid):
+    """Автовыдача или (если товар не на автомате) приветствие для ручного заказа."""
+    handled = autodelivery.start(sale, info, inv, pid)
+    if handled:
+        print("Автовыдача: заказ", inv, "взят в работу")
+    else:
+        welcome_manual(inv, pid)
+    return handled
+
+
+def process_retries(limit=5):
+    """Повторно запрашиваем подробности отложенных заказов и запускаем автовыдачу."""
+    queue = _retry_load()
+    if not queue:
+        return
+    changed = False
+    for inv, rec in list(queue.items())[:limit]:
+        info = get_order_info(inv)
+        if info is not None:
+            pending.record_info(inv, info)
+            pid = rec.get("pid") or str(info.get("item_id") or info.get("id_goods") or "")
+            queue.pop(inv)
+            changed = True
+            _retry_save(queue)
+            notify(f"🔁 Заказ {inv}: подробности от GGSel получены, запускаю выдачу.")
+            start_delivery(rec.get("sale") or {}, inv, info, pid)
+        elif time.time() - float(rec.get("since") or 0) > RETRY_GIVE_UP:
+            queue.pop(inv)
+            changed = True
+            notify(f"❗ Заказ {inv}: GGSel так и не отдал подробности заказа за 3 часа — "
+                   f"автовыдача не запущена, выполните вручную (или /auto {inv}).")
+        time.sleep(1)
+    if changed:
+        _retry_save(queue)
+
+
+def run_auto(inv):
+    """/auto 12345678 — запустить автовыдачу по заказу вручную (если не запустилась)."""
+    inv = re.sub(r"\D", "", str(inv))
+    if not inv:
+        return "Напишите номер заказа: /auto 12345678"
+    if autodelivery._get_record(inv):
+        return (f"Заказ {inv} уже есть в журнале автовыдачи — повторно не запускаю, чтобы не было дубля. "
+                f"Посмотреть: /chat {inv}")
+    info = get_order_info_retry(inv)
+    if info is None:
+        return f"❌ GGSel не отдал подробности заказа {inv}, попробуйте позже."
+    pending.record_info(inv, info)
+    pid = str(info.get("item_id") or info.get("id_goods") or "")
+    q = _retry_load()
+    if q.pop(inv, None) is not None:
+        _retry_save(q)
+    if autodelivery.start({}, info, inv, pid):
+        return f"✅ Заказ {inv}: автовыдача запущена, результат придёт сообщением."
+    return f"Заказ {inv} (товар {pid}) не на автовыдаче — выполните вручную."
 
 
 def get_product_data(product_id):
@@ -478,7 +572,7 @@ def main():
     pending.record_sales(sales)
     pending.setup(tg_token=TG_TOKEN, chat_id=TG_CHAT_ID, get_last_sales=get_last_sales,
                   get_order_info=get_order_info, notify=notify, hide=hide, money=money,
-                  seen_ids=seen)
+                  seen_ids=seen, run_auto=run_auto)
     stats.setup()
     try:
         thank_you.setup(config=(autodelivery._config or {}).get("thank_you"), send_chat=send_chat,
@@ -499,20 +593,25 @@ def main():
             pending.record_sales(sales)
             new = [s for s in sales if sale_id(s) and sale_id(s) not in seen]
             for sale in reversed(new):
-                info = get_order_info(sale_id(sale))
-                pending.record_info(sale_id(sale), info)
+                inv = sale_id(sale)
+                info = get_order_info_retry(inv)
+                pending.record_info(inv, info)
                 send_telegram(format_sale(sale, info))
-                seen.append(sale_id(sale))
+                seen.append(inv)
                 save_seen(seen)
-                print("Отправлен заказ", sale_id(sale))
-                handled = False
+                print("Отправлен заказ", inv)
                 pid = sale_product_id(sale) or str((info or {}).get("item_id") or (info or {}).get("id_goods") or "")
                 if info is not None:
-                    handled = autodelivery.start(sale, info, sale_id(sale), pid)
-                    if handled:
-                        print("Автовыдача: заказ", sale_id(sale), "взят в работу")
-                if not handled:
-                    welcome_manual(sale_id(sale), pid)
+                    start_delivery(sale, inv, info, pid)
+                else:
+                    # раньше такой заказ молча уходил в «ручные» — теперь повторяем, пока GGSel не ответит
+                    q = _retry_load()
+                    q[inv] = {"pid": pid, "since": time.time(),
+                              "sale": {k: sale.get(k) for k in ("invoice_id", "id", "product", "name") if k in sale}}
+                    _retry_save(q)
+                    notify(f"⚠️ Заказ {inv}: GGSel не отдал подробности заказа — выдача отложена, "
+                           f"повторяю каждую минуту (вручную: /auto {inv}).")
+            process_retries()
             time.sleep(CHECK_EVERY)
         except Exception as e:
             errors += 1

@@ -73,6 +73,7 @@ COMMANDS_G2 = ("g2", "g2bulk")
 COMMANDS_G2GAME = ("g2game",)
 COMMANDS_BPA = ("bpa", "byprice")
 COMMANDS_STATS = ("stats", "stat", "стат", "статистика")
+COMMANDS_AUTO = ("auto", "авто")
 
 
 def _chat_text(inv):
@@ -866,6 +867,7 @@ HELP = (
     "/pending 01.12-05.12 — за период\n"
     "/pending 7 — за последние 7 дней\n"
     "/order 12345678 — статус одного заказа\n"
+    "/auto 12345678 — запустить автовыдачу по заказу, если она не запустилась (повторно не выдаёт)\n"
     "/stats — статистика продаж: выбор товара и периода (3 дня, неделя, 2 недели, месяц) кнопками\n"
     "/stats 105391677 7 — товар по номеру карточки за 7 дней; /stats crew — поиск по названию; "
     "/stats все 30 — все товары за месяц\n"
@@ -1062,7 +1064,7 @@ def _handle_message(msg):
              or cmd in COMMANDS_EPORDER or cmd in COMMANDS_STOCK or cmd in COMMANDS_STOCKADD
              or cmd in COMMANDS_STOCKDEL or cmd in COMMANDS_TOSTOCK or cmd in COMMANDS_PROMO or cmd in COMMANDS_CREW
              or cmd in COMMANDS_G2 or cmd in COMMANDS_G2GAME or cmd in COMMANDS_BPA
-             or cmd in COMMANDS_STATS or cmd in ("start", "help"))
+             or cmd in COMMANDS_STATS or cmd in COMMANDS_AUTO or cmd in ("start", "help"))
     if not known:
         return
     if not _allowed(chat, user):
@@ -1267,6 +1269,15 @@ def _handle_message(msg):
             _send(chat_id, html.escape(text), reply_to=msg.get("message_id"))
         threading.Thread(target=work_crew, daemon=True).start()
         return
+    if cmd in COMMANDS_AUTO:
+        def work_auto():
+            try:
+                text = _h["run_auto"](args) if _h.get("run_auto") else "команда не настроена"
+            except Exception as e:
+                text = f"❌ /auto: ошибка {_hide(e)[:200]}"
+            _send(chat_id, html.escape(text), reply_to=msg.get("message_id"))
+        threading.Thread(target=work_auto, daemon=True).start()
+        return
     if cmd in COMMANDS_STARS:
         inv = re.sub(r"\D", "", args)
         if not inv:
@@ -1457,10 +1468,11 @@ def _backfill(seen_ids):
 
 # ---------------------------------------------------------------- запуск
 
-def setup(tg_token, chat_id, get_last_sales, get_order_info, notify, hide, money=None, seen_ids=None):
+def setup(tg_token, chat_id, get_last_sales, get_order_info, notify, hide, money=None, seen_ids=None,
+          run_auto=None):
     """Вызывается из main.py: запускает приём команд в отдельном потоке."""
     _h.update(tg_token=tg_token, chat_id=chat_id, get_last_sales=get_last_sales,
-              get_order_info=get_order_info, notify=notify, hide=hide, money=money)
+              get_order_info=get_order_info, notify=notify, hide=hide, money=money, run_auto=run_auto)
     threading.Thread(target=_poll_loop, daemon=True).start()
     if seen_ids:
         threading.Thread(target=_backfill, args=(list(seen_ids),), daemon=True).start()

@@ -146,6 +146,14 @@ def _load_state():
         return {}
 
 
+def _json_default(o):
+    """Decimal и прочие числа из библиотек — в обычные числа, иначе журнал не сохранится."""
+    try:
+        return float(o)
+    except (TypeError, ValueError):
+        return str(o)
+
+
 def _save_state(state):
     try:
         os.makedirs(STATE_DIR, exist_ok=True)
@@ -153,7 +161,7 @@ def _save_state(state):
         items = sorted(state.items(), key=lambda kv: kv[1].get("ts", 0))[-2000:]
         tmp = STATE_FILE + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(dict(items), f, ensure_ascii=False)
+            json.dump(dict(items), f, ensure_ascii=False, default=_json_default)
         os.replace(tmp, STATE_FILE)
     except Exception as e:
         print("Автовыдача: не удалось сохранить состояние:", e)

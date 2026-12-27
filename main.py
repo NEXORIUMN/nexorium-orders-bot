@@ -233,7 +233,9 @@ def run_auto(inv):
     inv = re.sub(r"\D", "", str(inv))
     if not inv:
         return "Напишите номер заказа: /auto 12345678"
-    if autodelivery._get_record(inv):
+    if autodelivery.forget_dry_run(inv):
+        pass        # заказ прошёл в тестовом режиме (ничего не куплено) — запускаем заново, уже по-боевому
+    elif autodelivery._get_record(inv):
         return (f"Заказ {inv} уже есть в журнале автовыдачи — повторно не запускаю, чтобы не было дубля. "
                 f"Посмотреть: /chat {inv}")
     info = get_order_info_retry(inv)

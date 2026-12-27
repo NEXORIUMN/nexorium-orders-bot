@@ -178,6 +178,18 @@ def _set_status(invoice_id, **fields):
         _save_state(state)
 
 
+def forget_dry_run(invoice_id):
+    """Убрать из журнала заказ, прошедший в тестовом режиме (ничего не куплено), чтобы /auto выполнил его снова."""
+    with _lock:
+        state = _load_state()
+        rec = state.get(str(invoice_id))
+        if not rec or rec.get("status") != "dry_run" or rec.get("or_stage") or rec.get("costs"):
+            return False
+        state.pop(str(invoice_id))
+        _save_state(state)
+        return True
+
+
 def _get_record(invoice_id):
     with _lock:
         return _load_state().get(invoice_id)

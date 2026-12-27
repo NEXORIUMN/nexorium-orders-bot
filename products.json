@@ -1254,6 +1254,10 @@
         "тайван|гонконг|макао|tw|hk|mo|cht": "os_cht",
         "ази|asia": "os_asia"
       }
+    },
+    "106395017": {
+      "title": "OpenRouter кредиты",
+      "kind": "openrouter"
     }
   }
 }

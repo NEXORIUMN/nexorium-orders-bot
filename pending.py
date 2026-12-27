@@ -76,6 +76,7 @@ COMMANDS_STATS = ("stats", "stat", "стат", "статистика")
 COMMANDS_AUTO = ("auto", "авто")
 COMMANDS_STUCK = ("stuck", "невыданные")
 COMMANDS_STARSCHECK = ("starscheck", "проверказвезд")
+COMMANDS_OR = ("or", "openrouter")
 
 
 def _chat_text(inv):
@@ -872,6 +873,7 @@ HELP = (
     "/auto 12345678 — запустить автовыдачу по заказу, если она не запустилась (повторно не выдаёт)\n"
     "/stuck — невыданные заказы автовыдачи за сутки и причина (/stuck 48 — за 48 ч)\n"
     "/stuck fix — то же и повторная выдача звёзд через Fragment, где это безопасно\n"
+    "/or — кошелёк OpenRouter (адрес и баланс); /or <ссылка Coinbase> — проверить ссылку (ничего не платит)\n"
     "/starscheck — невыданные заказы звёзд: уходила ли оплата и есть ли покупка в истории Fragment (ничего не покупает)\n"
     "/starscheck fix — сверить оплаченные заказы с историей Fragment сейчас и написать покупателям «готово» (ничего не покупает)\n"
     "/stats — статистика продаж: выбор товара и периода (3 дня, неделя, 2 недели, месяц) кнопками\n"
@@ -1070,7 +1072,8 @@ def _handle_message(msg):
              or cmd in COMMANDS_EPORDER or cmd in COMMANDS_STOCK or cmd in COMMANDS_STOCKADD
              or cmd in COMMANDS_STOCKDEL or cmd in COMMANDS_TOSTOCK or cmd in COMMANDS_PROMO or cmd in COMMANDS_CREW
              or cmd in COMMANDS_G2 or cmd in COMMANDS_G2GAME or cmd in COMMANDS_BPA
-             or cmd in COMMANDS_STATS or cmd in COMMANDS_AUTO or cmd in COMMANDS_STUCK or cmd in COMMANDS_STARSCHECK or cmd in ("start", "help"))
+             or cmd in COMMANDS_STATS or cmd in COMMANDS_AUTO or cmd in COMMANDS_STUCK or cmd in COMMANDS_STARSCHECK or cmd in COMMANDS_OR
+             or cmd in ("start", "help"))
     if not known:
         return
     if not _allowed(chat, user):
@@ -1274,6 +1277,16 @@ def _handle_message(msg):
                 text = f"❌ /crew: ошибка {_hide(e)[:200]}"
             _send(chat_id, html.escape(text), reply_to=msg.get("message_id"))
         threading.Thread(target=work_crew, daemon=True).start()
+        return
+    if cmd in COMMANDS_OR:
+        def work_or():
+            import autodelivery
+            try:
+                text = autodelivery.openrouter_check(args.strip())
+            except Exception as e:
+                text = f"❌ /or: ошибка {_hide(e)[:200]}"
+            _send(chat_id, html.escape(text), reply_to=msg.get("message_id"))
+        threading.Thread(target=work_or, daemon=True).start()
         return
     if cmd in COMMANDS_STARSCHECK:
         def work_sc():

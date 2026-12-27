@@ -74,6 +74,8 @@ import mzr
 import thank_you
 import packetup
 import byprice
+import openrouter
+from decimal import Decimal
 
 print = functools.partial(print, flush=True)
 
@@ -466,6 +468,13 @@ def _startup_announce(notify):
         report = f"⚠️ Промокоды за отзывы: проверка не удалась ({_hide(e)[:120]})"
     if report:
         text += "\n\n" + report
+    if any(v.get("kind") == "openrouter" for k, v in _config.get("ggsel_products", {}).items()
+           if not k.startswith("_")):
+        try:
+            report = openrouter.startup_report()
+        except Exception as e:
+            report = f"⚠️ OpenRouter: проверка не удалась ({_hide(e)[:120]})"
+        text += "\n\n" + report
     try:
         report = fragment_stars.startup_report(DRY_RUN)
     except Exception as e:
@@ -666,8 +675,9 @@ def start(sale, info, invoice_id, product_id):
                     f"выдаю как «{product.get('title', key)}» (по названию).")
     needs_g2 = product.get("kind") == "g2bulk"
     needs_pup = product.get("kind") == "packetup_code"
+    own = product.get("kind") == "openrouter"      # платим сами, ключ поставщика не нужен
     if (needs_g2 and not g2bulk.KEY) or (needs_pup and not packetup.configured()) or \
-            (not needs_g2 and not needs_pup and not EPINBY_KEY):
+            (not needs_g2 and not needs_pup and not own and not EPINBY_KEY):
         _notify(f"⚠️ Заказ {invoice_id}: нет ключа поставщика для «{product.get('title', '')}», "
                 f"выдайте вручную.")
         return False
@@ -728,6 +738,8 @@ def _deliver_safe(invoice_id, product, info, resume=None):
             _deliver_packetup(invoice_id, product, info, resume)
         elif product.get("kind") == "epinby_voucher":
             _deliver_voucher(invoice_id, product, info, resume)
+        elif product.get("kind") == "openrouter":
+            _deliver_openrouter(invoice_id, product, info, resume)
         else:
             _deliver(invoice_id, product, info, resume)
     except Exception as e:
@@ -2838,6 +2850,10 @@ def _buyer_watch_loop():
             _buyer_watch_once()
         except Exception as e:
             print("Ожидание ответов покупателей: ошибка", _hide(e)[:200])
+        try:
+            _or_link_watch_once()
+        except Exception as e:
+            print("Ожидание ссылок OpenRouter: ошибка", _hide(e)[:200])
         try:
             _activation_watch_once()
         except Exception as e:
@@ -6398,3 +6414,415 @@ def _deliver_mix(invoice_id, product, info, resume=None):
     _notify(f"✅ Заказ {invoice_id} выдан автоматически: {' + '.join(done) or plan_text} → {who}."
             + _profit_line(invoice_id) + _balance_line()
             + (_mzr_balance_line() if via_mzr else "") + (_g2_balance_line() if via_g2 else ""))
+
+
+# ---------------------------------------------------------------- OpenRouter (оплачиваем ссылку сами)
+#
+# "kind": "openrouter" — 1 единица товара = $1 кредитов OpenRouter. Покупатель присылает ссылку оплаты
+# Coinbase (поле заказа или чат). Бот через ROZO оплачивает её в USDC (Base) со своего кошелька —
+# подробности и защита от двойной оплаты в openrouter.py.
+
+OR_FEE = float(os.getenv("OPENROUTER_FEE", "0.05") or 0.05)   # комиссия OpenRouter, уже в сумме ссылки
+OR_LINK_WAIT_DAYS = 2           # сколько ждать ссылку от покупателя
+OR_RECEIPT_WAIT = 10 * 60       # ждать подтверждения перевода в сети
+OR_SETTLE_WAIT = 60 * 60        # ждать, пока ROZO оплатит счёт Coinbase
+OR_PAID_STAGES = ("signed", "sent", "paid")
+
+MSG_OR_LINK = (
+    "Здравствуйте! {reason}\n\n"
+    "Чтобы пополнить OpenRouter на ${credits:g}, пришлите сюда, в чат, ссылку на оплату:\n"
+    "1. Зайдите на openrouter.ai → Settings → Credits\n"
+    "2. Выберите пополнение криптовалютой (Crypto) на сумму ${credits:g}\n"
+    "3. Откроется страница оплаты Coinbase (адрес начинается с payments.coinbase.com) — "
+    "скопируйте ссылку и отправьте её сюда.\n\n"
+    "Сами ссылку не оплачивайте — оплатим мы. Coinbase покажет сумму на 5% больше — это комиссия "
+    "OpenRouter, так и должно быть."
+)
+MSG_OR_DONE = (
+    "✅ Ссылка оплачена! ${credits:g} зачислятся на ваш аккаунт OpenRouter в течение нескольких минут.\n"
+    "Проверить баланс: openrouter.ai/settings/credits"
+)
+
+
+def _or_credits(info):
+    try:
+        return round(float(str((info or {}).get("cnt_goods") or "").replace(",", ".")), 2) or None
+    except ValueError:
+        return None
+
+
+def _or_link_from_options(info):
+    for _, value in _options(info or {}):
+        link = openrouter.find_link(value)
+        if link:
+            return link
+    return openrouter.find_link(str((info or {}).get("options") or ""))
+
+
+def _or_test():
+    return DRY_RUN or openrouter.DRY_RUN
+
+
+def _deliver_openrouter(invoice_id, product, info, resume=None):
+    if resume:
+        credits = resume.get("amount")
+        if resume.get("or_stage") in OR_PAID_STAGES:
+            _or_after_send(invoice_id, credits)        # перевод уже подписан/ушёл — только досматриваем
+            return
+        link = resume.get("or_link")
+    else:
+        credits = _or_credits(info)
+        link = _or_link_from_options(info)
+        if not credits:
+            _set_status(invoice_id, status="manual", error="не понял количество")
+            _notify(f"❗ OpenRouter, заказ {invoice_id}: не понял, на сколько $ пополнять "
+                    f"(количество: {(info or {}).get('cnt_goods')}). Выдайте вручную.")
+            return
+        _set_status(invoice_id, status="new", amount=credits, plan=[credits], or_link=link,
+                    player_id=openrouter.link_id(link) or "")
+    if not link:
+        _or_ask_link(invoice_id, credits, "Мы не нашли в заказе ссылку на оплату OpenRouter.")
+        return
+    _or_pay(invoice_id, credits, link)
+
+
+def _or_ask_link(invoice_id, credits, reason, group_note=""):
+    """Просим у покупателя (новую) ссылку и ждём её в чате."""
+    if _or_test():
+        _set_status(invoice_id, status="dry_run", error=reason)
+        _notify(f"🧪 Тест. OpenRouter, заказ {invoice_id} (${credits:g}): {reason} {group_note}\n"
+                f"В боевом режиме бот попросил бы у покупателя ссылку и ждал её в чате.")
+        return
+    try:
+        msgs = (_hooks.get("read_chat") or (lambda _i: []))(invoice_id) or []
+    except Exception:
+        msgs = []
+    seen = max((int(m["id"]) for m in msgs if str(m.get("id") or "").isdigit()), default=0)
+    _set_status(invoice_id, status="await_link", error=reason, warned_at=time.time(), seen_id=seen)
+    _send_chat(invoice_id, MSG_OR_LINK.format(reason=reason, credits=credits))
+    _notify(f"🔗 OpenRouter, заказ {invoice_id} (${credits:g}): {reason} {group_note}\n"
+            f"Попросил у покупателя ссылку — оплачу, как только пришлёт.")
+
+
+def _or_link_watch_once():
+    """Заказы OpenRouter, ждущие ссылку: ищем её в новых сообщениях покупателя."""
+    fn = _hooks.get("read_chat")
+    if not fn:
+        return
+    with _lock:
+        state = _load_state()
+    for inv, rec in state.items():
+        if rec.get("status") != "await_link":
+            continue
+        if time.time() - float(rec.get("warned_at") or time.time()) > OR_LINK_WAIT_DAYS * 86400:
+            _set_status(inv, status="manual", error="покупатель не прислал ссылку")
+            _notify(f"⚠️ OpenRouter, заказ {inv}: покупатель {OR_LINK_WAIT_DAYS} дн. не прислал ссылку. "
+                    f"Ничего не оплачено, решите вручную.")
+            continue
+        msgs = fn(inv)
+        if not msgs:
+            continue
+        seen = int(rec.get("seen_id") or 0)
+        new = sorted((m for m in msgs if _is_buyer(m) and str(m.get("id") or "").isdigit() and int(m["id"]) > seen),
+                     key=lambda m: int(m["id"]))
+        if not new:
+            continue
+        _set_status(inv, seen_id=int(new[-1]["id"]))
+        link = next((openrouter.find_link(m.get("message")) for m in reversed(new)
+                     if openrouter.find_link(m.get("message"))), None)
+        if not link:
+            continue
+        _set_status(inv, status="new", or_link=link, player_id=openrouter.link_id(link) or "", error="")
+        threading.Thread(target=_or_pay_safe, args=(inv, rec.get("amount"), link), daemon=True).start()
+
+
+def _or_pay_safe(invoice_id, credits, link):
+    try:
+        _or_pay(invoice_id, credits, link)
+    except Exception as e:
+        _set_status(invoice_id, status="error", error=_hide(e)[:300])
+        _notify(f"❗ OpenRouter, заказ {invoice_id}: внутренняя ошибка, проверьте вручную.\n{_hide(e)[:300]}")
+
+
+def _or_manual(invoice_id, why, extra=""):
+    _set_status(invoice_id, status="manual", error=why)
+    _notify(f"❗ OpenRouter, заказ {invoice_id}: {why}{extra}")
+
+
+_OR_BAD_LINK = {"LINK_USED_OR_EXPIRED", "LINK_NOT_FOUND", "LINK_NOT_PAYABLE", "PAYMENT_EXPIRED"}
+
+
+def _or_pay(invoice_id, credits, link):
+    credits = float(credits)
+    lid = openrouter.link_id(link)
+    # одна ссылка — один заказ: если её уже оплачивали (или платим) по другому заказу — не трогаем
+    with _lock:
+        state = _load_state()
+    for other, r in state.items():
+        if other != str(invoice_id) and r.get("player_id") == lid and lid and \
+                (r.get("or_stage") in OR_PAID_STAGES or r.get("status") == "done"):
+            _or_manual(invoice_id, f"эта ссылка уже оплачивалась по заказу {other} — второй раз не плачу. "
+                                   f"Свяжитесь с покупателем.")
+            return
+
+    try:
+        q = openrouter.quote(link)
+    except openrouter.OrError as e:
+        if e.code in _OR_BAD_LINK or e.http in (404, 410, 422):
+            _or_ask_link(invoice_id, credits, "Ссылка на оплату не работает: она уже оплачена или устарела.",
+                         f"(ROZO: {e})")
+        else:
+            _or_manual(invoice_id, f"ROZO не прочитал ссылку: {_hide(e)[:200]}. Ничего не оплачено.")
+        return
+    merchant, original, total = q["merchant"], q["original"], q["total"]
+    link_credits = round(original / (1 + OR_FEE), 2) if original else None
+    head = (f"OpenRouter, заказ {invoice_id}: оплачено ${credits:g} кредитов.\n"
+            f"Ссылка: {merchant or 'получатель не указан'}, счёт ${original} "
+            f"(≈ ${link_credits} кредитов), с комиссией ROZO к оплате ${total}.")
+    if merchant and "openrouter" not in merchant.lower():
+        _or_manual(invoice_id, f"ссылка не от OpenRouter ({merchant}) — не плачу.", "\n" + head)
+        return
+    if not original or not total:
+        _or_manual(invoice_id, "ROZO не назвал сумму ссылки — не плачу.", f"\n{str(q['raw'])[:300]}")
+        return
+    if abs(link_credits - credits) > 0.06:
+        _or_ask_link(invoice_id, credits, f"Ссылка на оплату создана на ${link_credits:g}, а в заказе "
+                                          f"${credits:g}. Нужна ссылка ровно на ${credits:g}.", "\n" + head)
+        return
+    if total > openrouter.MAX_USD or total > credits * (1 + OR_FEE) * 1.03 + 0.5:
+        _or_manual(invoice_id, f"сумма к оплате ${total} больше допустимой — не плачу.", "\n" + head)
+        return
+    try:
+        ok, why = openrouter.payable(openrouter.invoice_status(lid=q["link_id"]))
+    except openrouter.OrError as e:
+        ok, why = None, f"ROZO не ответил о статусе ссылки ({e})"
+    if ok is False:
+        _or_ask_link(invoice_id, credits, "Ссылка на оплату уже не действует (оплачена или истекла).",
+                     f"({why})\n{head}")
+        return
+    if ok is None and not _or_test():
+        _or_manual(invoice_id, f"{why} — не плачу.", "\n" + head)
+        return
+
+    if not openrouter.configured():
+        if _or_test():
+            _set_status(invoice_id, status="dry_run")
+            _notify(f"🧪 Тест. {head}\nСтатус ссылки: {'можно платить' if ok else why}.\n"
+                    f"Кошелёк не задан — дальше не иду. Ничего не оплачено.")
+        else:
+            _or_manual(invoice_id, "кошелёк не задан (OPENROUTER_WALLET_SEED) — оплатите вручную.", "\n" + head)
+        return
+
+    with openrouter._pay_lock:
+        _or_pay_locked(invoice_id, credits, link, q, head)
+    rec = _get_record(invoice_id) or {}
+    if rec.get("or_stage") in OR_PAID_STAGES:
+        _or_after_send(invoice_id, credits)
+
+
+def _or_pay_locked(invoice_id, credits, link, q, head):
+    test = _or_test()
+    try:
+        c = openrouter.create(link, q.get("receipt"))
+    except openrouter.OrError as e:
+        if e.code == "QUOTE_RECEIPT_INVALID_OR_EXPIRED":
+            try:
+                c = openrouter.create(link, openrouter.quote(link).get("receipt"))
+            except openrouter.OrError as e2:
+                e = e2
+                c = None
+        else:
+            c = None
+        if c is None:
+            if e.code == "ORDER_ALREADY_ACTIVE":
+                _or_manual(invoice_id, "по этой ссылке уже идёт оплата (кто-то заплатил) — не плачу.",
+                           f"\n{head}\nROZO: {e}")
+            elif e.code in _OR_BAD_LINK or e.http in (404, 410):
+                _or_ask_link(invoice_id, credits, "Ссылка на оплату уже не действует (оплачена или истекла).",
+                             f"(ROZO: {e})")
+            else:
+                _or_manual(invoice_id, f"ROZO не создал заказ: {_hide(e)[:200]}. Ничего не оплачено.", "\n" + head)
+            return
+    rozo_id = c.get("rozoPaymentId")
+    src_c = c.get("source") or {}
+    if not rozo_id:
+        _or_manual(invoice_id, "ROZO не вернул номер заказа — не плачу.", f"\n{str(c)[:300]}")
+        return
+    _set_status(invoice_id, or_rozo=rozo_id)
+    if str(src_c.get("chainId") or "8453") != "8453" or str(src_c.get("tokenSymbol") or "USDC").upper() != "USDC" \
+            or c.get("sourceMismatch"):
+        _or_manual(invoice_id, f"ROZO открыл заказ не в USDC Base ({src_c}) — не плачу.", "\n" + head)
+        return
+    try:
+        pay = openrouter.payment(rozo_id)
+    except openrouter.OrError as e:
+        _or_manual(invoice_id, f"ROZO не показал реквизиты: {e}. Ничего не оплачено.", "\n" + head)
+        return
+    src = pay.get("source") or {}
+    to = str(src.get("receiverAddress") or "").strip()
+    try:
+        amount = Decimal(str(src.get("amount")))
+    except Exception:
+        amount = None
+    exp = openrouter._ts(pay.get("expiresAt") or c.get("expiresAt"))
+    left = (exp - time.time()) / 60 if exp else None
+    plan = (f"\nЗаказ ROZO {rozo_id}: перевести {amount} USDC (Base) на {to or '—'}"
+            + (f", срок ещё {left:.0f} мин" if left is not None else ""))
+    problems = []
+    if not openrouter.unpaid(pay):
+        problems.append(f"заказ ROZO уже не «не оплачен» ({pay.get('status')}) — возможно, деньги уже ушли")
+    if str(src.get("chainId")) != "8453" or str(src.get("tokenSymbol") or "").upper() != "USDC":
+        problems.append(f"реквизиты не в USDC Base ({src.get('chainId')}/{src.get('tokenSymbol')})")
+    if not openrouter.ADDR_RE.match(to):
+        problems.append("нет адреса получателя")
+    if amount is None or amount <= 0 or amount < Decimal(str(q["total"])) - Decimal("0.01") \
+            or amount > Decimal(str(q["total"])) * Decimal("1.03") + Decimal("0.5") \
+            or amount > Decimal(str(openrouter.MAX_USD)):
+        problems.append(f"сумма {amount} USDC не сходится с ценой ${q['total']}")
+    if left is not None and left * 60 < openrouter.EXPIRY_MARGIN:
+        problems.append("заказ ROZO скоро истечёт")
+    try:
+        ok, why = openrouter.payable(openrouter.invoice_status(rozo_id=rozo_id))
+    except openrouter.OrError as e:
+        ok, why = None, str(e)
+    if ok is not True:
+        problems.append(f"ссылку нельзя оплатить: {why}")
+    try:
+        bal, eth = openrouter.usdc_balance(), openrouter.eth_balance()
+        wallet = f"\n👛 На кошельке {float(bal):.2f} USDC, {float(eth):.5f} ETH"
+    except Exception as e:
+        bal = eth = None
+        wallet = f"\n👛 Баланс кошелька не узнал: {_hide(e)[:100]}"
+    if bal is not None and amount is not None and bal < amount:
+        problems.append(f"на кошельке мало USDC ({float(bal):.2f} < {amount})")
+    if eth is not None and eth < Decimal("0.00002"):
+        problems.append("на кошельке нет ETH на комиссию сети")
+
+    if test:
+        _set_status(invoice_id, status="dry_run")
+        _notify(f"🧪 Тест. {head}{plan}{wallet}\n"
+                + ("Проверки пройдены — в боевом режиме оплатил бы." if not problems
+                   else "В боевом режиме НЕ оплатил бы: " + "; ".join(problems))
+                + "\nНичего не оплачено (OPENROUTER_DRY_RUN=1).")
+        return
+    if problems:
+        _or_manual(invoice_id, "не плачу: " + "; ".join(problems) + ".", f"\n{head}{plan}{wallet}")
+        return
+
+    try:
+        tx_hash, raw, nonce, gas_eth = openrouter.build_transfer(to, amount)
+    except Exception as e:
+        _or_manual(invoice_id, f"перевод не собрался: {_hide(e)[:200]}. Ничего не оплачено.", f"\n{head}{plan}")
+        return
+    if eth is not None and eth < gas_eth:
+        _or_manual(invoice_id, f"мало ETH на комиссию сети (нужно до {float(gas_eth):.6f}). Ничего не оплачено.",
+                   wallet)
+        return
+    # сначала в журнал, потом в сеть: после перезапуска бот повторит ЭТУ ЖЕ транзакцию, а не новую
+    _set_status(invoice_id, status="in_progress", or_stage="signed", or_tx=tx_hash, or_raw=raw, or_nonce=nonce,
+                or_to=to, or_amount=str(amount), or_total=q["total"], or_signed_at=time.time())
+    _cost_add(invoice_id, "openrouter", float(amount), "ROZO")
+    sent, errs = openrouter.broadcast(raw)
+    _set_status(invoice_id, or_stage="sent" if sent else "signed")
+    if not sent:
+        print(f"OpenRouter {invoice_id}: сеть не приняла перевод сразу:", errs)
+    # ждём попадания в блок здесь же, под замком — следующий платёж возьмёт правильный nonce
+    deadline = time.time() + 120
+    while time.time() < deadline:
+        try:
+            if openrouter.receipt(tx_hash) is not None:
+                break
+        except Exception:
+            pass
+        time.sleep(4)
+
+
+def _or_after_send(invoice_id, credits):
+    """Перевод подписан: убеждаемся, что он в сети, и ждём, пока ROZO оплатит счёт."""
+    rec = _get_record(invoice_id) or {}
+    tx, raw, rozo_id = rec.get("or_tx"), rec.get("or_raw"), rec.get("or_rozo")
+    credits = float(credits or rec.get("amount") or 0)
+    info = f"\nПеревод: {openrouter.tx_link(tx)}\nЗаказ ROZO: {rozo_id}"
+    if rec.get("or_stage") != "paid":
+        start = time.time()                     # после перезапуска — снова ждём полный срок
+        got = None
+        last_push = 0
+        while time.time() - start < OR_RECEIPT_WAIT:
+            try:
+                got = openrouter.receipt(tx)
+            except Exception:
+                got = None
+            if got is not None:
+                break
+            try:
+                if openrouter.nonce_used(rec.get("or_nonce")):
+                    for _ in range(4):          # узлы сети могут отставать друг от друга
+                        time.sleep(10)
+                        got = openrouter.receipt(tx)
+                        if got is not None:
+                            break
+                    if got is None:
+                        _or_manual(invoice_id, "перевод не прошёл: его место заняла другая транзакция "
+                                               "кошелька. Деньги по этому заказу, скорее всего, НЕ ушли — "
+                                               "проверьте кошелёк перед повтором.", info)
+                        return
+                    break
+            except Exception:
+                pass
+            if raw and time.time() - last_push > 60:
+                openrouter.broadcast(raw)          # та же транзакция — повтор безопасен
+                last_push = time.time()
+            time.sleep(6)
+        if got is None:
+            _or_manual(invoice_id, f"перевод {OR_RECEIPT_WAIT // 60} мин не подтверждается сетью. "
+                                   f"НЕ платите повторно — проверьте ссылку ниже.", info)
+            return
+        if got is False:
+            _or_manual(invoice_id, "сеть отклонила перевод — USDC не ушли (списана только комиссия сети). "
+                                   "Проверьте и при необходимости оплатите вручную.", info)
+            _cost_add(invoice_id, "openrouter", 0, "ROZO")
+            return
+        _set_status(invoice_id, or_stage="paid", or_paid_at=time.time())
+        rec = _get_record(invoice_id) or {}
+
+    start = time.time()
+    state = "wait"
+    while time.time() - start < OR_SETTLE_WAIT:
+        try:
+            st = openrouter.invoice_status(rozo_id=rozo_id)
+            pay = openrouter.payment(rozo_id)
+            state = openrouter.settle_state(st, pay)
+        except Exception:
+            state = "wait"
+        if state != "wait":
+            break
+        time.sleep(20)
+    if state == "settled":
+        _set_status(invoice_id, status="done", done=[f"${credits:g}"])
+        _send_chat(invoice_id, MSG_OR_DONE.format(credits=credits))
+        _send_chat(invoice_id, MSG_DONE)
+        _notify(f"✅ OpenRouter, заказ {invoice_id}: оплатил ссылку, ${credits:g} кредитов у покупателя.{info}"
+                + _profit_line(invoice_id) + openrouter.balance_line())
+        return
+    why = {"failed": "ROZO получил деньги, но не смог оплатить счёт Coinbase",
+           "expired": "заказ ROZO истёк"}.get(state, f"ROZO {OR_SETTLE_WAIT // 60} мин не подтверждает оплату счёта")
+    _or_manual(invoice_id, f"{why}. USDC ушли — НЕ платите повторно; напишите в поддержку ROZO "
+                           f"(hi@rozo.ai) с номером заказа и переводом.", info)
+
+
+def openrouter_check(link):
+    """/or <ссылка> — прочитать ссылку (ничего не платит). /or — кошелёк."""
+    if not link:
+        return openrouter.startup_report()
+    link = openrouter.find_link(link)
+    if not link:
+        return "Не вижу ссылку payments.coinbase.com/…"
+    q = openrouter.quote(link)
+    try:
+        ok, why = openrouter.payable(openrouter.invoice_status(lid=q["link_id"]))
+    except openrouter.OrError as e:
+        ok, why = None, str(e)
+    credits = round(q["original"] / (1 + OR_FEE), 2) if q["original"] else None
+    return (f"🔗 {q['merchant'] or 'получатель не указан'}: счёт ${q['original']} (≈ ${credits} кредитов), "
+            f"комиссия ROZO ${q['fee']}, к оплате ${q['total']}.\n"
+            f"Статус: {'можно платить' if ok else why}.\nНичего не оплачено.")

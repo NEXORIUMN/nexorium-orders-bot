@@ -6632,8 +6632,8 @@ def _or_pay(invoice_id, credits, link):
         _or_after_send(invoice_id, credits)
 
 
-def _or_pay_locked(invoice_id, credits, link, q, head):
-    test = _or_test()
+def _or_pay_locked(invoice_id, credits, link, q, head, force_test=False):
+    test = force_test or _or_test()
     try:
         c = openrouter.create(link, q.get("receipt"))
     except openrouter.OrError as e:
@@ -6715,7 +6715,8 @@ def _or_pay_locked(invoice_id, credits, link, q, head):
         _notify(f"🧪 Тест. {head}{plan}{wallet}\n"
                 + ("Проверки пройдены — в боевом режиме оплатил бы." if not problems
                    else "В боевом режиме НЕ оплатил бы: " + "; ".join(problems))
-                + "\nНичего не оплачено (OPENROUTER_DRY_RUN=1).")
+                + ("\nНичего не оплачено (проверка /or test)." if force_test
+                   else "\nНичего не оплачено (OPENROUTER_DRY_RUN=1)."))
         return
     if problems:
         _or_manual(invoice_id, "не плачу: " + "; ".join(problems) + ".", f"\n{head}{plan}{wallet}")
@@ -6823,10 +6824,20 @@ def _or_after_send(invoice_id, credits):
 
 
 def openrouter_check(link):
-    """/or <ссылка> — прочитать ссылку (ничего не платит). /or — кошелёк."""
+    """/or <ссылка> — прочитать ссылку (ничего не платит). /or — кошелёк.
+    /or test <ссылка> — весь путь до оплаты: заказ ROZO, реквизиты, баланс; деньги НЕ отправляет."""
     if not link:
         return openrouter.startup_report()
+    full = bool(re.match(r"\s*(test|тест)\b", link, re.I))
     link = openrouter.find_link(link)
+    if link and full:
+        q = openrouter.quote(link)
+        credits = round(q["original"] / (1 + OR_FEE), 2) if q["original"] else 0
+        head = (f"Проверка /or test: ссылка {q['merchant'] or 'получатель не указан'}, счёт ${q['original']} "
+                f"(≈ ${credits} кредитов), к оплате ${q['total']}.")
+        with openrouter._pay_lock:
+            _or_pay_locked(f"ortest-{int(time.time())}", credits, link, q, head, force_test=True)
+        return "Готово — результат проверки выше отдельным сообщением. Ничего не оплачено."
     if not link:
         return "Не вижу ссылку payments.coinbase.com/…"
     q = openrouter.quote(link)

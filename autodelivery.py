@@ -493,6 +493,12 @@ def _startup_announce(notify):
         report = f"⚠️ Fragment: проверка не удалась ({_hide(e)[:120]})"
     if report:
         text += "\n\n" + report
+    try:
+        report = _premium_startup_report()
+    except Exception as e:
+        report = f"⚠️ Telegram Premium: проверка не удалась ({_hide(e)[:120]})"
+    if report:
+        text += "\n\n" + report
     if not notify(text):
         print("Автовыдача: отчёт о запуске не отправился в Telegram, длина", len(text))
 
@@ -687,7 +693,7 @@ def start(sale, info, invoice_id, product_id):
                     f"выдаю как «{product.get('title', key)}» (по названию).")
     needs_g2 = product.get("kind") == "g2bulk"
     needs_pup = product.get("kind") == "packetup_code"
-    own = product.get("kind") == "openrouter"      # платим сами, ключ поставщика не нужен
+    own = product.get("kind") in ("openrouter", "tg_premium")   # платим сами, ключ EpinBy не нужен
     if (needs_g2 and not g2bulk.KEY) or (needs_pup and not packetup.configured()) or \
             (not needs_g2 and not needs_pup and not own and not EPINBY_KEY):
         _notify(f"⚠️ Заказ {invoice_id}: нет ключа поставщика для «{product.get('title', '')}», "
@@ -752,6 +758,8 @@ def _deliver_safe(invoice_id, product, info, resume=None):
             _deliver_voucher(invoice_id, product, info, resume)
         elif product.get("kind") == "openrouter":
             _deliver_openrouter(invoice_id, product, info, resume)
+        elif product.get("kind") == "tg_premium":
+            _deliver_premium(invoice_id, product, info, resume)
         else:
             _deliver(invoice_id, product, info, resume)
     except Exception as e:
@@ -6849,3 +6857,191 @@ def openrouter_check(link):
     return (f"🔗 {q['merchant'] or 'получатель не указан'}: счёт ${q['original']} (≈ ${credits} кредитов), "
             f"комиссия ROZO ${q['fee']}, к оплате ${q['total']}.\n"
             f"Статус: {'можно платить' if ok else why}.\nНичего не оплачено.")
+
+
+# ---------------------------------------------------------------- Telegram Premium (Fragment)
+#
+# "kind": "tg_premium" — подарок Premium на 3, 6 или 12 месяцев на username покупателя через Fragment
+# (тот же кошелёк, что для звёзд). Срок — из варианта заказа (или "months" в настройке карточки).
+
+PREMIUM_USER_OPT = "username|юзер|ник|telegram|телеграм|тг|аккаунт|логин|получател"
+PREMIUM_MONTHS_OPT = "срок|период|длител|подписк|месяц|тариф|вариант|premium|премиум"
+PREMIUM_RECHECK_HOURS = 2
+
+MSG_PREMIUM_ALREADY = (
+    "Здравствуйте! У аккаунта {username} уже активен Telegram Premium, а подарить подписку поверх "
+    "действующей Telegram не позволяет. Напишите, пожалуйста, сюда другой username — продавец ответит в ближайшее время."
+)
+
+
+def parse_premium_months(text):
+    """'6 месяцев (+500 RUB)' -> 6, '1 год' -> 12, 'полгода' -> 6. Только 3, 6 или 12."""
+    low = str(text or "").lower().replace("ё", "е")
+    low = re.sub(r"\(\s*[+-][^)]*\)", " ", low)          # «(+500 RUB)» — надбавка к цене
+    if "полгода" in low or "пол года" in low:
+        return 6
+    m = re.search(r"(\d+)\s*(?:мес|month|mo\b|м\b)", low)
+    if m and int(m.group(1)) in (3, 6, 12):
+        return int(m.group(1))
+    if re.search(r"\b(?:1\s*)?(?:год|year)\b", low) or re.search(r"\b12\b", low):
+        return 12
+    m = re.fullmatch(r"\s*(3|6|12)\s*", low)
+    return int(m.group(1)) if m else None
+
+
+def _premium_parse(product, info):
+    """-> (username, months, ошибка)"""
+    options = _options(info or {})
+    username = parse_username(_find_option(options, product.get("username_option", PREMIUM_USER_OPT)))
+    if not username:
+        for _, value in options:
+            if "@" in value or "t.me/" in value.lower():
+                username = parse_username(value)
+                if username:
+                    break
+    months = None
+    for name, value in options:
+        if _option_name_match(name, product.get("username_option", PREMIUM_USER_OPT)) and \
+                not _option_name_match(name, product.get("months_option", PREMIUM_MONTHS_OPT)):
+            continue
+        months = parse_premium_months(value) or (parse_premium_months(name) if not value else None)
+        if months:
+            break
+    if not months:
+        months = product.get("months")      # по названию карточки не гадаем: там часто «3/6/12 месяцев»
+    try:
+        cnt = int(float(str((info or {}).get("cnt_goods") or 1).replace(",", ".")))
+    except ValueError:
+        cnt = 1
+    missing = [w for w, v in (("username", username), ("срок подписки", months)) if not v]
+    if cnt > 1:
+        missing.append(f"количество {cnt} шт. (подарить можно только одну подписку)")
+    return username, (int(months) if months else None), (", ".join(missing) if missing else None)
+
+
+def _deliver_premium(invoice_id, product, info, resume=None):
+    title = "Telegram Premium"
+    if resume:
+        username, months = resume.get("player_id"), int(resume.get("amount") or 0)
+        if resume.get("fragment_stage") == "paying":
+            got = fragment_stars.premium_recheck(username, months, resume.get("frag_before"))
+            if got:
+                _premium_done(invoice_id, username, months, "после перезапуска — найдено в истории Fragment")
+                return
+            _set_status(invoice_id, status="manual", error="перезапуск во время оплаты Premium")
+            _notify(f"❗ Заказ {invoice_id}: {title} {months} мес. для {username} — бот перезапустился во время "
+                    f"оплаты через Fragment. Проверьте историю Fragment и кошелёк: {fragment_stars.wallet_link()}\n"
+                    f"Повторно НЕ покупал.")
+            return
+    else:
+        username, months, err = _premium_parse(product, info)
+        if err:
+            _set_status(invoice_id, status="manual", error=f"не разобраны опции: {err}")
+            _notify(f"❗ Заказ {invoice_id} ({title}): не понял {err}. Выдайте вручную.\n"
+                    f"Опции: {_options(info or {}) or (info or {}).get('options')}\n"
+                    f"Количество: {(info or {}).get('cnt_goods')}")
+            return
+        _set_status(invoice_id, status="new", player_id=username, amount=months, plan=[months])
+
+    if not fragment_stars.configured():
+        _set_status(invoice_id, status="manual", error="Fragment не подключён")
+        _notify(f"❗ Заказ {invoice_id}: {title} {months} мес. для {username} — Fragment не подключён, выдайте вручную.")
+        return
+
+    if DRY_RUN or fragment_stars.DRY_RUN:
+        q = fragment_stars.premium_quote(username, months)
+        _set_status(invoice_id, status="dry_run")
+        if q.get("ok"):
+            pay = f"{q['to_pay']:.2f} GRAM" if q.get("to_pay") is not None else f"≈ ${q.get('usd')}"
+            _notify(f"🧪 Тест. Заказ {invoice_id}: {title} {months} мес. → {username}.\n"
+                    f"Fragment: к оплате {pay} (≈ ${q.get('usd')}). "
+                    + (f"⚠️ {q['short']}" if q.get("short") else "Денег хватает.")
+                    + "\nНичего не куплено (тестовый режим).")
+        else:
+            _notify(f"🧪 Тест. Заказ {invoice_id}: {title} {months} мес. → {username}: {q.get('error')}.\n"
+                    f"Ничего не куплено (тестовый режим).")
+        return
+
+    def on_paying(msg_hash, before):
+        _set_status(invoice_id, status="in_progress", fragment_stage="paying", frag_msg=str(msg_hash),
+                    frag_before=before, route="fragment")
+
+    r = fragment_stars.premium_buy(username, months, on_paying)
+    st = r.get("status")
+    if r.get("usd") is not None and st in ("done", "unconfirmed", "unknown"):
+        _cost_add(invoice_id, "fragment_premium", r.get("usd"), "Fragment")
+    if st == "done":
+        _premium_done(invoice_id, username, months, "по истории Fragment" if r.get("via_history") else "")
+        return
+    if st == "bad_username":
+        _set_status(invoice_id, status="manual", error="неверный username")
+        _send_error_chat(invoice_id, MSG_BAD_USERNAME.format(username=username))
+        _notify(f"⚠️ Заказ {invoice_id}: {title} {months} мес. — Fragment не нашёл {username}. "
+                f"Ничего не куплено, выдайте вручную.")
+        return
+    if st == "already":
+        _set_status(invoice_id, status="manual", error="Premium уже активен")
+        _send_chat(invoice_id, MSG_PREMIUM_ALREADY.format(username=username))
+        _notify(f"⚠️ Заказ {invoice_id}: {title} {months} мес. — у {username} уже активен Premium, "
+                f"подарить нельзя. Покупателю написал, что нужен другой username. Ничего не куплено.")
+        return
+    if st in ("unconfirmed", "unknown"):
+        _set_status(invoice_id, status="manual", fragment_stage="unconfirmed", frag_msg=str(r.get("msg_hash")),
+                    frag_before=r.get("before"), error=r.get("error") or "Fragment не подтвердил")
+        _notify(f"⏳ Заказ {invoice_id}: {title} {months} мес. для {username} — оплата ушла, но Fragment пока "
+                f"не подтвердил ({r.get('error') or 'нет подтверждения'}). Повторно НЕ покупаю, "
+                f"проверяю историю Fragment ещё {PREMIUM_RECHECK_HOURS} ч.\n{fragment_stars.wallet_link()}")
+        threading.Thread(target=_premium_recheck_loop, args=(invoice_id, username, months, r.get("before")),
+                         daemon=True).start()
+        return
+    _set_status(invoice_id, status="manual", error=r.get("error") or "Fragment не купил")
+    _notify(f"❗ Заказ {invoice_id}: {title} {months} мес. для {username} — не купил: {r.get('error')}. "
+            f"Денег не тратил, выдайте вручную." + fragment_stars.balance_line())
+
+
+def _premium_done(invoice_id, username, months, note=""):
+    _set_status(invoice_id, status="done", fragment_stage="done", done=[f"Premium {months} мес."])
+    _send_chat(invoice_id, MSG_DONE)
+    _notify(f"✅ Заказ {invoice_id} выдан автоматически: Telegram Premium {months} мес. → {username} (Fragment)"
+            + (f", {note}" if note else "") + "." + _profit_line(invoice_id) + fragment_stars.balance_line())
+
+
+def _premium_recheck_loop(invoice_id, username, months, before):
+    deadline = time.time() + PREMIUM_RECHECK_HOURS * 3600
+    while time.time() < deadline:
+        time.sleep(120)
+        rec = _get_record(invoice_id) or {}
+        if rec.get("status") == "done":
+            return
+        if fragment_stars.premium_recheck(username, months, before):
+            _premium_done(invoice_id, username, months, "подтвердилось по истории Fragment")
+            return
+    _notify(f"❗ Заказ {invoice_id}: Telegram Premium {months} мес. для {username} — за {PREMIUM_RECHECK_HOURS} ч. "
+            f"подарок так и не появился в истории Fragment. Проверьте вручную, повторно НЕ покупал.")
+
+
+def _premium_startup_report():
+    cards = [k for k, v in _config.get("ggsel_products", {}).items()
+             if not k.startswith("_") and v.get("kind") == "tg_premium"]
+    if not cards:
+        return None
+    if not fragment_stars.configured():
+        return "👑 Telegram Premium: Fragment не подключён — заказы пойдут на ручную выдачу"
+    prices = fragment_stars.premium_prices()
+    line = "👑 Telegram Premium через Fragment (карточки " + ", ".join(cards) + ")"
+    if prices:
+        line += "\nЦены Fragment: " + ", ".join(f"{m} мес. ${float(p[1]):.2f}" for m, p in sorted(prices.items()))
+    for k in cards:
+        data = _card_data(k) if "_card_data" in globals() else None
+        found = []
+        for opt in (data or {}).get("options") or []:
+            for v in opt.get("variants") or []:
+                if str(v.get("visible", 1)) == "0":
+                    continue
+                m = parse_premium_months(v.get("text") or v.get("value"))
+                found.append(f"{m} мес." if m else f"❓«{str(v.get('text') or v.get('value'))[:30]}»")
+        if found:
+            line += f"\nКарточка {k}: варианты → " + ", ".join(found)
+        elif data:
+            line += f"\nКарточка {k}: опции {[str(o.get('label') or o.get('name')) for o in data.get('options') or []]}"
+    return line

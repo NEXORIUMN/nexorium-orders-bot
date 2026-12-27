@@ -632,3 +632,209 @@ def startup_report(global_dry_run):
         text += f"\nСостояние кошелька: {state} (активируется при первой оплате)"
     text += "\nВход на Fragment: " + ("✅" if not login_error else f"❌ {login_error}")
     return text
+
+
+# ---------------------------------------------------------------- Telegram Premium (подарок через Fragment)
+#
+# Тот же кошелёк, куки и защита, что у звёзд: подпись → on_paying (запись в журнал) → отправка денег.
+# EpinBy Premium через API не продаёт, поэтому запасного поставщика нет.
+
+PREMIUM_QUEUE_WAIT = float(os.getenv("FRAGMENT_PREMIUM_QUEUE_WAIT", "900") or 900)
+
+
+def _reason_premium(e):
+    try:
+        import pyfragment.exceptions as E
+        if isinstance(e, E.AlreadySubscribedError):
+            return "у получателя уже активен Telegram Premium — Fragment не даёт подарить поверх"
+    except Exception:
+        pass
+    return _reason(e)
+
+
+async def _premium_price(client, months):
+    """(цена в GRAM, в $) за подписку на months месяцев по витрине Fragment."""
+    for p in await client.get_premium_packages():
+        if int(p.months) == int(months):
+            return p.gram, p.usd
+    return None, None
+
+
+def premium_prices():
+    """{месяцы: (GRAM, $)} или None."""
+    async def go():
+        return await (await _get_client()).get_premium_packages()
+    try:
+        return {int(p.months): (p.gram, p.usd) for p in _run(go(), timeout=90)}
+    except Exception as e:
+        print("Цены Premium на Fragment не получены:", _reason(e))
+        return None
+
+
+async def _premium_history_count(client, username, months):
+    try:
+        history = await client.get_premium_history()
+    except Exception:
+        return None
+    return sum(1 for h in history if _same_user(h.username, username) and int(h.months) == int(months))
+
+
+async def _wait_premium_history(client, username, months, before):
+    if before is None:
+        return False
+    deadline = time.monotonic() + HISTORY_WAIT
+    while time.monotonic() < deadline:
+        count = await _premium_history_count(client, username, months)
+        if count is not None and count > before:
+            return True
+        await asyncio.sleep(30)
+    return False
+
+
+def premium_recheck(username, months, before):
+    """Появился ли подарок в истории Fragment: True / False / None (история не получена)."""
+    async def go():
+        return await _premium_history_count(await _get_client(), username, months)
+    try:
+        count = _run(go(), timeout=90)
+    except Exception:
+        return None
+    if count is None or before is None:
+        return None
+    return count > int(before)
+
+
+async def _premium_quote(username, months):
+    from pyfragment.domains.payments.invoice import create_invoice, request_transaction
+    from pyfragment.domains.purchases.premium import PREMIUM_FLOW
+    from pyfragment.exceptions import UserNotFoundError, AlreadySubscribedError
+    from pyfragment.utils.transaction import extract_message, unsigned_int
+    client = await _get_client()
+    try:
+        recipient = await client.check_premium_recipient(username, months)
+    except UserNotFoundError:
+        return {"ok": False, "bad_username": True, "error": "получатель не найден на Fragment"}
+    except AlreadySubscribedError as e:
+        return {"ok": False, "already": True, "error": _reason_premium(e)}
+    gram, usd = await _premium_price(client, months)
+    gram_bal, usdt_bal, state = await _balance(client)
+    await PREMIUM_FLOW.open(client)
+    req_id = await create_invoice(client, PREMIUM_FLOW, {"recipient": recipient.recipient, "months": months,
+                                                         "payment_method": _pay_method()})
+    tx = await request_transaction(client, PREMIUM_FLOW, req_id, {"show_sender": int(SHOW_SENDER)})
+    to_pay = None
+    if not PAY_USDT:
+        to_pay = Decimal(unsigned_int(extract_message(tx).get("amount"))) / Decimal(10 ** 9)
+    return {"ok": True, "gram": gram, "usd": usd, "to_pay": to_pay, "gram_balance": gram_bal,
+            "usdt_balance": usdt_bal, "short": _enough(gram_bal, usdt_bal, to_pay or gram, usd)}
+
+
+def premium_quote(username, months):
+    """Всё, кроме оплаты (счёт на Fragment создаётся и сам истекает)."""
+    lock = _NoLock() if PARALLEL else _buy_lock
+    with lock:
+        try:
+            return _run(_premium_quote(username, int(months)), timeout=180)
+        except Exception as e:
+            return {"ok": False, "error": _reason_premium(e)}
+
+
+async def _premium_buy(username, months, on_paying, stage):
+    from pyfragment.exceptions import UserNotFoundError, AlreadySubscribedError
+    client = await _get_client()
+    res = {"status": "skip", "username": username, "months": months}
+    try:
+        await client.check_premium_recipient(username, months)
+    except UserNotFoundError:
+        return {**res, "status": "bad_username", "error": "получатель не найден на Fragment"}
+    except AlreadySubscribedError as e:
+        return {**res, "status": "already", "error": _reason_premium(e)}
+    except Exception as e:
+        return {**res, "error": _reason(e)}
+    try:
+        gram, usd = await _premium_price(client, months)
+        gram_bal, usdt_bal, _state = await _balance(client)
+    except Exception as e:
+        return {**res, "error": _reason(e)}
+    res.update(gram=gram, usd=usd)
+    need_gram, need_usd = Decimal(str(gram or 0)), Decimal(str(usd or 0))
+    with _money_lock:
+        short = _enough(gram_bal - _reserved["gram"],
+                        (usdt_bal - _reserved["usd"]) if usdt_bal is not None else None, gram, usd)
+        if short:
+            return {**res, "error": "не хватает денег: " + short, "low_funds": True}
+        _reserved["gram"] += need_gram
+        _reserved["usd"] += need_usd
+    try:
+        before = await _premium_history_count(client, username, months)
+        stage["before"] = before
+
+        async def hook(intent):
+            on_paying(intent.msg_hash, before)
+            stage["msg"] = intent.msg_hash
+
+        token = _cur_hook.set(hook)
+        try:
+            result = await client.purchase_premium(username, months, show_sender=SHOW_SENDER,
+                                                   payment_method=_pay_method())
+        except Exception as e:
+            if stage.get("msg"):
+                return {**res, "status": "unknown", "msg_hash": stage["msg"], "before": before,
+                        "error": _reason_premium(e)}
+            if isinstance(e, UserNotFoundError):
+                return {**res, "status": "bad_username", "error": "получатель не найден на Fragment"}
+            if isinstance(e, AlreadySubscribedError):
+                return {**res, "status": "already", "error": _reason_premium(e)}
+            return {**res, "error": _reason(e)}
+        finally:
+            _cur_hook.reset(token)
+    finally:
+        with _money_lock:
+            _reserved["gram"] -= need_gram
+            _reserved["usd"] -= need_usd
+    res.update(msg_hash=result.transaction_id, before=before)
+    try:
+        res["balance_after"] = (await _balance(client))[1 if PAY_USDT else 0]
+    except Exception:
+        pass
+    if result.confirmed:
+        return {**res, "status": "done"}
+    if await _wait_premium_history(client, username, months, before):
+        return {**res, "status": "done", "via_history": True}
+    return {**res, "status": "unconfirmed"}
+
+
+def premium_buy(username, months, on_paying, queue_wait=None):
+    """
+    Подарить Premium на months месяцев. on_paying(msg_hash, before) — прямо перед отправкой денег.
+    status: done | bad_username | already | skip (денег не тратили) | unconfirmed | unknown.
+    """
+    months = int(months)
+    stage = {"msg": None, "before": None}
+    wait = PREMIUM_QUEUE_WAIT if queue_wait is None else queue_wait
+    deadline = time.monotonic() + wait
+    if PARALLEL:
+        with _same_lock:
+            same = _same.setdefault(("premium", str(username).lower().lstrip("@"), months), threading.Lock())
+        locks = [same, _slots]
+    else:
+        locks = [_buy_lock]
+    taken = []
+    for lk in locks:
+        if not lk.acquire(timeout=max(0.0, deadline - time.monotonic())):
+            for t in reversed(taken):
+                t.release()
+            return {"status": "skip", "username": username, "months": months, "busy": True,
+                    "error": "Fragment занят другими покупками"}
+        taken.append(lk)
+    try:
+        return _run(_premium_buy(username, months, on_paying, stage), timeout=BUY_TIMEOUT)
+    except concurrent.futures.TimeoutError:
+        return {"status": "unknown", "msg_hash": stage["msg"], "before": stage["before"], "username": username,
+                "months": months, "error": "Fragment не ответил вовремя"}
+    except Exception as e:
+        return {"status": "unknown" if stage["msg"] else "skip", "msg_hash": stage["msg"], "before": stage["before"],
+                "username": username, "months": months, "error": _reason_premium(e)}
+    finally:
+        for t in reversed(taken):
+            t.release()

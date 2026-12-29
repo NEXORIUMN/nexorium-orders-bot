@@ -410,6 +410,7 @@ def setup(notify, send_chat, hide, product_data=None, read_chat=None, read_chat_
         print("Проверка подтверждений Fragment не возобновилась:", _hide(e)[:150])
     threading.Thread(target=_stock_import_safe, name="stock-import", daemon=True).start()
     threading.Thread(target=_buyer_watch_loop, name="buyer-watch", daemon=True).start()
+    threading.Thread(target=_epic_watch_loop, name="epic-watch", daemon=True).start()
 
 
 def _startup_announce_safe(notify):
@@ -4375,6 +4376,10 @@ def _pup_send(invoice_id, product, codes, qty, label, order_no, margin, attempts
     """Отправить купленные ключи покупателю и отчитаться в группу. supplier="ByPrice" — ключи с bypriceactivate.pro."""
     title = product.get("title", "Товар")
     supplier = supplier or (_get_record(invoice_id) or {}).get("key_supplier") or "PacketUP HUB"
+    if _epic_chat_on(product) and not (_get_record(invoice_id) or {}).get("epic_fallback"):
+        # активация прямо в чате: покупатель присылает код Epic, ключ ему не показываем
+        if _epic_start(invoice_id, product, codes, qty, label, order_no, attempts, supplier):
+            return
     template = MSG_PUP_TEMPLATES.get(product.get("message", ""), "✅ Спасибо за покупку!\n\n{codes}")
     text = template.format(codes=_pup_codes_line(codes))
     links = [l for l in (_get_record(invoice_id) or {}).get("bpa_links") or [] if l] if supplier == "ByPrice" else []
@@ -4400,18 +4405,29 @@ def _pup_send(invoice_id, product, codes, qty, label, order_no, margin, attempts
                 f"новый не купит):\n" + "\n".join(codes))
         return
     _set_status(invoice_id, status="done", pup_codes_sent=True)
-    if product.get("thank_you_after") and thank_you.active() and not thank_you.already(invoice_id):
-        # вслед за инструкцией — новогоднее сообщение с промокодом (текст из products.json → thank_you)
-        try:
-            card = next((k for k, v in _config.get("ggsel_products", {}).items() if v is product),
-                        (_get_record(invoice_id) or {}).get("product_id"))
-            fn(invoice_id, thank_you.text(card))
-            thank_you.mark(invoice_id, sent="crew")
-        except Exception as e:
-            print(f"Заказ {invoice_id}: сообщение с промокодом не отправилось:", _hide(e)[:150])
+    _thank_you_after(invoice_id, product)
     if product.get("activation_check") == "bypriceactivate":
         # следим, когда покупатель активирует ключ, чтобы попросить подтвердить заказ (_activation_watch_once)
         _set_status(invoice_id, watch_keys=codes, watch_since=time.time(), watch_last=time.time())
+    _pup_report(invoice_id, title, codes, qty, label, order_no, attempts, supplier,
+                "ключ с инструкцией отправлен покупателю")
+
+
+def _thank_you_after(invoice_id, product):
+    """Вслед за выдачей — новогоднее сообщение с промокодом (текст из products.json → thank_you)."""
+    fn = _hooks.get("send_chat")
+    if not (fn and product.get("thank_you_after") and thank_you.active() and not thank_you.already(invoice_id)):
+        return
+    try:
+        card = next((k for k, v in _config.get("ggsel_products", {}).items() if v is product),
+                    (_get_record(invoice_id) or {}).get("product_id"))
+        fn(invoice_id, thank_you.text(card))
+        thank_you.mark(invoice_id, sent="crew")
+    except Exception as e:
+        print(f"Заказ {invoice_id}: сообщение с промокодом не отправилось:", _hide(e)[:150])
+
+
+def _pup_report(invoice_id, title, codes, qty, label, order_no, attempts, supplier, what):
     partial = (f"\n⚠️ Выдано {len(codes)} из {qty} — остальное {supplier} вернул на баланс."
                if len(codes) < qty else "")
     tries = f"\nКупил с {attempts}-й попытки (до этого у PacketUP не было в наличии)." if attempts > 1 else ""
@@ -4422,9 +4438,311 @@ def _pup_send(invoice_id, product, codes, qty, label, order_no, margin, attempts
             bal_line = f"\n📦 Баланс PacketUP HUB: ${packetup.balance().get('available')}"
     except Exception:
         bal_line = ""
-    _notify(f"✅ Заказ {invoice_id} выдан автоматически: {title} — ключ с инструкцией отправлен покупателю "
+    _notify(f"✅ Заказ {invoice_id} выдан автоматически: {title} — {what} "
             f"({', '.join(_mask(c) for c in codes)}).\n{supplier}: {label}, заказ {order_no}"
             f"{partial}{tries}{_profit_line(invoice_id)}{bal_line}")
+
+
+# ---------------------------------------------------------------- Fortnite: активация через чат (код Epic)
+#
+# Включается в products.json у карточки: "chat_activation": true. Ключ бот покупает как обычно, но покупателю
+# не отправляет: даёт ссылку входа Epic (epic_login_url, официальный epicgames.com). Покупатель присылает в чат
+# текст страницы с кодом, бот отправляет ключ + код на сайт активации (bypriceactivate.Activation), показывает
+# ник аккаунта, после «да» подтверждает и ждёт начисления. Код Epic живёт около минуты — чаты таких заказов
+# читаются каждые EPIC_EVERY секунд. Сам код нигде не сохраняется и в группу не попадает.
+# Не вышло до подтверждения (сайт поменялся, ключ не принят, покупатель молчит) — бот отправляет ключ
+# с обычной инструкцией (как раньше). После подтверждения ключ уже мог уйти на аккаунт — тогда только менеджер.
+
+EPIC_EVERY = 4                # сек между проверками чатов заказов, ждущих код Epic
+EPIC_WAIT_HOURS = 24          # покупатель не прислал код — отправляем ключ с инструкцией
+EPIC_REMIND_MIN = 20          # напоминание, если код не пришёл
+EPIC_CONFIRM_MIN = 45         # сайт хранит вход 60 мин; после — нужен новый код
+EPIC_MAX_CODES = 5            # столько раз код «устарел/неверный» — дальше ключ с инструкцией
+EPIC_STATUS_MIN = 20          # столько ждём начисления после подтверждения
+EPIC_LINK = ("https://www.epicgames.com/id/login/switch-account?redirect_uri=https%3A%2F%2Fwww.epicgames.com"
+             "%2Fid%2Fapi%2Fredirect%3Fflow%3Dlogin%26responseType%3Dcode%26clientId%3Daf43dc71dd91452396fcdffbd7a8e8a9")
+_EPIC_YES = re.compile(r"^\s*(?:да|дa|ага|верно|правильно|подтверждаю|yes|y|ok|ок|окей|\+|го|давай|он|мой)\b", re.I)
+_EPIC_NO = re.compile(r"^\s*(?:нет|не тот|не мой|другой|no)\b", re.I)
+_epic_sessions = {}           # заказ -> {"act": Activation, "ts": время} — только в памяти бота
+
+MSG_EPIC_START = (
+    "✅ Спасибо за покупку! Активируем {title} прямо здесь, в чате — это 2 минуты.\n\n"
+    "🎥 Включите запись экрана до начала и не выключайте до конца активации — без видео претензии не принимаются.\n\n"
+    "1. Откройте ссылку — это официальный сайт Epic Games — и войдите в аккаунт, на который нужен {title} "
+    "(если уже вошли — выберите нужный аккаунт):\n{link}\n\n"
+    "2. Откроется страница с текстом в фигурных скобках — это не ошибка, так и должно быть. "
+    "Выделите весь текст (⌘A на Mac / Ctrl+A), скопируйте и сразу пришлите сюда, в чат. "
+    "Можно прислать только код — 32 символа после «authorizationCode». Код действует около минуты.\n\n"
+    "3. Я покажу ник аккаунта — проверьте и ответьте «да». Через пару минут {title} будет начислен.\n\n"
+    "🔐 Epic предупреждает, что код нельзя никому передавать: он даёт временный доступ к аккаунту. "
+    "Мы используем его только для активации — отправляйте его только сюда. После активации можно выйти "
+    "из всех сессий в настройках аккаунта Epic."
+)
+MSG_EPIC_NICK = ("Аккаунт Epic: {nick}\n\nАктивируем {title} на этот аккаунт? Ответьте «да».\n"
+                 "Если аккаунт не тот — откройте ссылку ещё раз, выберите нужный аккаунт и пришлите новый текст:\n{link}")
+MSG_EPIC_EXPIRED = ("⏳ Код Epic не подошёл — скорее всего, устарел (он действует около минуты). "
+                    "Откройте ссылку ещё раз и сразу пришлите новый текст:\n{link}")
+MSG_EPIC_SIGNIN = ("На странице нет кода — значит, вход в Epic не выполнен. Войдите в аккаунт по ссылке, "
+                   "откройте её ещё раз и пришлите текст:\n{link}")
+MSG_EPIC_AGAIN = "Подтверждение устарело. Откройте ссылку ещё раз и пришлите новый текст:\n{link}"
+MSG_EPIC_OTHER = "Хорошо. Откройте ссылку, выберите нужный аккаунт Epic и пришлите новый текст:\n{link}"
+MSG_EPIC_WORKING = "⏳ Активирую, обычно это 1–3 минуты…"
+MSG_EPIC_REMIND = "Жду текст со страницы Epic, чтобы активировать {title}. Ссылка для входа:\n{link}"
+MSG_EPIC_DONE = ("✅ Готово! {title} начислен на аккаунт Epic {nick}. Если в игре не видно — перезапустите Fortnite.\n\n"
+                 "Подтвердите, пожалуйста, заказ и оставьте отзыв 🙏 Приятной игры! 💙")
+MSG_EPIC_MANUAL = ("Активация задерживается — менеджер уже проверяет заказ и напишет вам здесь "
+                   "(часы работы 9:00–23:00 МСК). Спор открывать не нужно 🙏")
+
+
+def _epic_chat_on(product):
+    return str(product.get("chat_activation") or "").lower() in ("1", "true", "yes", "on")
+
+
+def _epic_link(product):
+    return product.get("epic_login_url") or EPIC_LINK
+
+
+def _epic_base(invoice_id, supplier):
+    """Сайт активации: у ключей ByPrice — адрес из их ссылки (287.bypriceactivate.pro), иначе bypriceactivate.pro."""
+    import bypriceactivate
+    links = [l for l in (_get_record(invoice_id) or {}).get("bpa_links") or [] if l] if supplier == "ByPrice" else []
+    site = _activation_site(links)
+    return ("https://" + site.split("/")[0]) if site else bypriceactivate.BASE
+
+
+def _epic_start(invoice_id, product, codes, qty, label, order_no, attempts, supplier):
+    """Вместо ключа — ссылка Epic. -> True, если сообщение ушло и заказ ждёт код."""
+    fn = _hooks.get("send_chat")
+    title = product.get("activated_title") or product.get("title", "Товар")
+    if not fn:
+        return False
+    try:
+        fn(invoice_id, MSG_EPIC_START.format(title=title, link=_epic_link(product)))
+    except Exception as e:
+        print(f"Заказ {invoice_id}: ссылка Epic не отправилась:", _hide(e)[:150])
+        return False
+    _set_status(invoice_id, status="await_epic", epic_keys=list(codes), epic_qty=qty, epic_label=label,
+                epic_order_no=order_no, epic_attempts=attempts, epic_supplier=supplier,
+                epic_base=_epic_base(invoice_id, supplier), epic_since=time.time(), epic_seen=_chat_max_id(invoice_id),
+                epic_codes_tried=0, epic_reminded=False)
+    _notify(f"🔑 Заказ {invoice_id}: {product.get('title', 'Товар')} — ключ куплен "
+            f"({', '.join(_mask(c) for c in codes)}, {supplier}), покупателю отправлена ссылка Epic. "
+            f"Жду код в чате и активирую сам.")
+    return True
+
+
+def _epic_product(rec):
+    return _config.get("ggsel_products", {}).get(rec.get("config_key") or rec.get("product_id", "")) or {}
+
+
+def _epic_fallback(invoice_id, why):
+    """Активация через чат не получилась (ключ ещё не использован) — отправляем ключ с обычной инструкцией."""
+    rec = _get_record(invoice_id) or {}
+    product = _epic_product(rec)
+    _epic_sessions.pop(invoice_id, None)
+    _set_status(invoice_id, status="in_progress", epic_fallback=True, epic_why=why)
+    _notify(f"⚠️ Заказ {invoice_id}: активация через чат не получилась ({why}). "
+            f"Отправляю покупателю ключ с обычной инструкцией.")
+    _send_chat(invoice_id, "Активировать прямо в чате сейчас не получается — ниже ключ и инструкция, "
+                           "как активировать самостоятельно. Если что-то не выйдет — напишите сюда, поможем.")
+    _pup_send(invoice_id, product, list(rec.get("epic_keys") or []), int(rec.get("epic_qty") or 1),
+              rec.get("epic_label") or product.get("title", "Товар"), rec.get("epic_order_no") or "?", "",
+              int(rec.get("epic_attempts") or 1), supplier=rec.get("epic_supplier"))
+
+
+def _epic_manual(invoice_id, why, tell_buyer=True):
+    """После подтверждения что-то пошло не так — ключ мог уйти на аккаунт: только менеджер."""
+    rec = _get_record(invoice_id) or {}
+    _epic_sessions.pop(invoice_id, None)
+    _set_status(invoice_id, status="manual", error=f"активация через чат: {why}")
+    if tell_buyer:
+        _send_chat(invoice_id, MSG_EPIC_MANUAL)
+    _notify(f"❗ Заказ {invoice_id}: активация Crew через чат — {why}. Ключ: "
+            f"{', '.join(_mask(c) for c in rec.get('epic_keys') or [])} ({rec.get('epic_supplier')}). "
+            f"Проверьте статус ключа (/crew {invoice_id}) и решите вручную.")
+
+
+def _epic_new_msgs(invoice_id, rec):
+    fn = _hooks.get("read_chat")
+    msgs = fn(invoice_id) if fn else None
+    if msgs is None:
+        return None
+    seen = int(rec.get("epic_seen") or 0)
+    new = sorted((m for m in msgs if _is_buyer(m) and str(m.get("id") or "").isdigit() and int(m["id"]) > seen),
+                 key=lambda m: int(m["id"]))
+    if new:
+        _set_status(invoice_id, epic_seen=int(new[-1]["id"]))
+    return new
+
+
+def _epic_try_code(invoice_id, rec, product, code):
+    """Ключи + код Epic -> страница с ником (ничего не покупаем). Решает, что ответить покупателю."""
+    import bypriceactivate
+    title = product.get("activated_title") or product.get("title", "Товар")
+    link = _epic_link(product)
+    act = bypriceactivate.Activation(rec.get("epic_base"))
+    res = act.prepare(list(rec.get("epic_keys") or []), code)
+    if res.get("ok"):
+        nick = res.get("nick") or "(ник не прочитался)"
+        _epic_sessions[invoice_id] = {"act": act, "ts": time.time()}
+        if product.get("chat_confirm_nick", True):
+            _set_status(invoice_id, status="await_epic_nick", epic_nick=res.get("nick"), epic_nick_at=time.time())
+            _send_chat(invoice_id, MSG_EPIC_NICK.format(nick=nick, title=title, link=link))
+            _notify(f"👤 Заказ {invoice_id}: код Epic принят, аккаунт {nick} — жду «да» от покупателя.")
+        else:
+            _set_status(invoice_id, epic_nick=res.get("nick"))
+            _epic_confirm(invoice_id, _get_record(invoice_id) or rec, product)
+        return
+    err = res.get("error") or "неизвестная ошибка"
+    tried = int(rec.get("epic_codes_tried") or 0) + 1
+    _set_status(invoice_id, epic_codes_tried=tried, epic_last_error=err[:200])
+    if res.get("epic") and tried < EPIC_MAX_CODES:
+        _send_chat(invoice_id, MSG_EPIC_EXPIRED.format(link=link))
+        if tried >= 2:
+            _notify(f"ℹ️ Заказ {invoice_id}: код Epic не подошёл уже {tried} раз(а) ({err[:150]}). Попросил новый.")
+        return
+    _epic_fallback(invoice_id, f"сайт активации: {err[:200]}")
+
+
+def _epic_confirm(invoice_id, rec, product):
+    sess = _epic_sessions.get(invoice_id)
+    link = _epic_link(product)
+    if not sess or time.time() - sess["ts"] > EPIC_CONFIRM_MIN * 60:
+        _epic_sessions.pop(invoice_id, None)
+        _set_status(invoice_id, status="await_epic")
+        _send_chat(invoice_id, MSG_EPIC_AGAIN.format(link=link))
+        return
+    res = sess["act"].confirm()
+    if not res.get("ok"):
+        if res.get("unknown"):
+            _epic_manual(invoice_id, f"подтверждение без ответа сайта ({res.get('error')})")
+        else:
+            # сайт отказал до начала активации — ключ не использован, отдаём его покупателю
+            _epic_fallback(invoice_id, f"подтверждение не принято: {str(res.get('error'))[:200]}")
+        return
+    _set_status(invoice_id, status="epic_activating", epic_public_id=res.get("public_id"), epic_confirm_at=time.time(),
+                epic_status_fails=0)
+    _send_chat(invoice_id, MSG_EPIC_WORKING)
+
+
+def _epic_finish(invoice_id, rec, product, nick=None):
+    title = product.get("activated_title") or product.get("title", "Товар")
+    nick = nick or rec.get("epic_nick") or "—"
+    _epic_sessions.pop(invoice_id, None)
+    _set_status(invoice_id, status="done", pup_codes_sent=True, activated=True, activated_at=time.time(),
+                epic_done=True)
+    _send_chat(invoice_id, MSG_EPIC_DONE.format(title=title, nick=nick))
+    _thank_you_after(invoice_id, product)
+    _pup_report(invoice_id, product.get("title", "Товар"), list(rec.get("epic_keys") or []),
+                int(rec.get("epic_qty") or 1), rec.get("epic_label") or title, rec.get("epic_order_no") or "?",
+                int(rec.get("epic_attempts") or 1), rec.get("epic_supplier") or "?",
+                f"активирован через чат на аккаунт {nick}")
+
+
+def _epic_watch_loop():
+    while True:
+        try:
+            _epic_watch_once()
+        except Exception as e:
+            print("Активация через чат: ошибка", _hide(e)[:200])
+        time.sleep(EPIC_EVERY)
+
+
+def _epic_watch_once():
+    import bypriceactivate
+    with _lock:
+        state = _load_state()
+    for inv, rec in state.items():
+        status = rec.get("status")
+        if status not in ("await_epic", "await_epic_nick", "epic_activating"):
+            continue
+        product = _epic_product(rec)
+        title = product.get("activated_title") or product.get("title", "Товар")
+        link = _epic_link(product)
+        if status == "epic_activating":
+            if time.time() - float(rec.get("epic_checked") or 0) < 8:
+                continue
+            _set_status(inv, epic_checked=time.time())
+            sess = _epic_sessions.get(inv)
+            st = sess["act"].status() if sess else bypriceactivate.order_status(rec.get("epic_public_id"),
+                                                                                rec.get("epic_base"))
+            if st.get("ok") and st["state"] == "done":
+                _epic_finish(inv, rec, product, st.get("nick"))
+            elif st.get("ok") and st["state"] in ("failed", "partial", "login"):
+                _epic_manual(inv, f"сайт активации: {st['state']} ({st.get('raw', '')[:200]})")
+            elif time.time() - float(rec.get("epic_confirm_at") or 0) > EPIC_STATUS_MIN * 60:
+                # статус так и не стал «готово» — последняя проверка по ключу на странице «Проверка кода»
+                checks = [bypriceactivate.check_key(k, base=rec.get("epic_base")) for k in rec.get("epic_keys") or []]
+                if checks and all(c.get("ok") and c.get("done") for c in checks):
+                    _epic_finish(inv, rec, product, next((c.get("nick") for c in checks if c.get("nick")), None))
+                else:
+                    _epic_manual(inv, f"за {EPIC_STATUS_MIN} мин начисление не подтвердилось "
+                                      f"({st.get('raw') or st.get('error') or ''})"[:300])
+            elif not st.get("ok"):
+                _set_status(inv, epic_status_fails=int(rec.get("epic_status_fails") or 0) + 1)
+            continue
+        new = _epic_new_msgs(inv, rec)
+        if new is None:
+            continue
+        if status == "await_epic":
+            waited = time.time() - float(rec.get("epic_since") or time.time())
+            if not new:
+                if waited > EPIC_WAIT_HOURS * 3600:
+                    _epic_fallback(inv, f"покупатель {EPIC_WAIT_HOURS} ч не прислал код Epic")
+                elif waited > EPIC_REMIND_MIN * 60 and not rec.get("epic_reminded"):
+                    _set_status(inv, epic_reminded=True)
+                    _send_chat(inv, MSG_EPIC_REMIND.format(title=title, link=link))
+                continue
+        texts = [str(m.get("message") or "") for m in new]
+        code = next((c for c in (bypriceactivate.extract_epic_code(t) for t in reversed(texts)) if c), None)
+        if code:
+            _epic_try_code(inv, _get_record(inv) or rec, product, code)
+            continue
+        if any(bypriceactivate.epic_not_signed_in(t) for t in texts):
+            _send_chat(inv, MSG_EPIC_SIGNIN.format(link=link))
+            continue
+        if status == "await_epic_nick":
+            if any(_EPIC_YES.search(t) for t in texts):
+                _epic_confirm(inv, rec, product)
+            elif any(_EPIC_NO.search(t) for t in texts):
+                _epic_sessions.pop(inv, None)
+                _set_status(inv, status="await_epic")
+                _send_chat(inv, MSG_EPIC_OTHER.format(link=link))
+
+
+def crew_test(text):
+    """/crewtest: проверить связку с сайтом активации. Без кода — только форма; с кодом Epic — шаг с ником
+    на тестовом ключе (ничего не покупает и не подтверждает). Код в ответе не показывается."""
+    import bypriceactivate
+    base = str((getattr(byprice, "_base", None) or {}).get("url") or os.getenv("BPA_BASE", "") or "").rstrip("/")
+    base = base if "bypriceactivate" in base else bypriceactivate.BASE
+    act = bypriceactivate.Activation(base)
+    lines = [f"🧪 Проверка активации через чат ({act.base})"]
+    try:
+        form, err = act.form_info()
+    except Exception as e:
+        return lines[0] + f"\n❌ страница не открылась: {_hide(e)[:150]}"
+    if not form:
+        return lines[0] + f"\n❌ {err}"
+    lines.append(f"✅ форма найдена: ключи → «{form['codes']}», код Epic → «{form['epic']}», "
+                 f"скрытые поля: {', '.join(form['hidden']) or 'нет'}")
+    code = bypriceactivate.extract_epic_code(text)
+    if not code:
+        if bypriceactivate.epic_not_signed_in(text):
+            lines.append("❌ в тексте нет кода: вход в Epic не выполнен")
+        else:
+            lines.append(f"Чтобы проверить шаг с ником: откройте ссылку, войдите в Epic и пришлите "
+                         f"/crewtest <весь текст страницы>\n{EPIC_LINK}")
+        return "\n".join(lines)
+    res = act.prepare(["FNCREW-TEST-TEST-TEST"], code)
+    if res.get("ok"):
+        lines.append(f"✅ код Epic принят, страница подтверждения открылась: ник «{res.get('nick') or '?'}», "
+                     f"активация {res.get('public_id') or '?'} (НЕ подтверждаю — тест)")
+    else:
+        lines.append(f"ответ сайта: {res.get('error')}"
+                     + (" — сайт считает, что дело в коде Epic" if res.get("epic") else ""))
+        lines.append("(тестовый ключ ненастоящий — ошибка про ключ ожидаема; важно, что сайт ответил по-человечески)")
+    return "\n".join(lines)
 
 
 def _deliver_packetup(invoice_id, product, info, resume=None):
@@ -5001,6 +5319,8 @@ def _pup_startup_report():
         except Exception as e:
             what = f"каталог не получен ({_hide(e)[:100]})"
         lines.append(f"📦 {product.get('title', key)} (карточка {key}): {mode}; PacketUP: {what}")
+        lines.append("   💬 активация через чат (код Epic): " + ("включена" if _epic_chat_on(product) else
+                     "выключена — покупатель получает ключ с инструкцией"))
     if any((p.get("bpa_match") or p.get("bpa_product_key")) for k, p in _config.get("ggsel_products", {}).items()
            if not k.startswith("_")):
         if byprice.configured():

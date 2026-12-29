@@ -69,6 +69,7 @@ COMMANDS_STOCKDEL = ("stockdel",)
 COMMANDS_TOSTOCK = ("tostock",)
 COMMANDS_PROMO = ("promo", "промо")
 COMMANDS_CREW = ("crew", "крю", "отряд")
+COMMANDS_CREWTEST = ("crewtest", "крютест")
 COMMANDS_G2 = ("g2", "g2bulk")
 COMMANDS_G2GAME = ("g2game",)
 COMMANDS_BPA = ("bpa", "byprice")
@@ -879,6 +880,7 @@ HELP = (
     "/stats — статистика продаж: выбор товара и периода (3 дня, неделя, 2 недели, месяц) кнопками\n"
     "/stats 105391677 7 — товар по номеру карточки за 7 дней; /stats crew — поиск по названию; "
     "/stats все 30 — все товары за месяц\n"
+    "/crewtest — проверить активацию Crew через чат (с текстом страницы Epic — шаг с ником, без покупки)\n"
     "/stats вчера, /stats сегодня, /stats 105391677 27.12 — за одни сутки (00:00–24:00 по Ижевску), по часам\n"
     "/fragment — проверить Fragment: кошелёк, баланс, вход\n"
     "/fragment @username 50 — тест покупки звёзд без оплаты (счёт создаётся, но не оплачивается)\n"
@@ -1073,7 +1075,7 @@ def _handle_message(msg):
              or cmd in COMMANDS_EPORDER or cmd in COMMANDS_STOCK or cmd in COMMANDS_STOCKADD
              or cmd in COMMANDS_STOCKDEL or cmd in COMMANDS_TOSTOCK or cmd in COMMANDS_PROMO or cmd in COMMANDS_CREW
              or cmd in COMMANDS_G2 or cmd in COMMANDS_G2GAME or cmd in COMMANDS_BPA
-             or cmd in COMMANDS_STATS or cmd in COMMANDS_AUTO or cmd in COMMANDS_STUCK or cmd in COMMANDS_STARSCHECK or cmd in COMMANDS_OR
+             or cmd in COMMANDS_STATS or cmd in COMMANDS_CREWTEST or cmd in COMMANDS_AUTO or cmd in COMMANDS_STUCK or cmd in COMMANDS_STARSCHECK or cmd in COMMANDS_OR
              or cmd in ("start", "help"))
     if not known:
         return
@@ -1084,6 +1086,20 @@ def _handle_message(msg):
     chat_id = chat["id"]
     if cmd in ("start", "help"):
         _send(chat_id, HELP)
+        return
+    if cmd in COMMANDS_CREWTEST:
+        def crewtest():
+            import autodelivery
+            try:
+                _send(chat_id, html.escape(autodelivery.crew_test(args)))
+            except Exception as e:
+                _send(chat_id, f"❗ Проверка не удалась: {html.escape(_hide(e)[:200])}")
+        threading.Thread(target=crewtest, daemon=True).start()
+        if "authorizationcode" in (args or "").lower() or re.search(r"\b[0-9a-f]{32}\b", args or "", re.I):
+            try:   # в сообщении код Epic (доступ к аккаунту) — убираем его из группы
+                tg("deleteMessage", chat_id=chat_id, message_id=msg.get("message_id"))
+            except Exception:
+                pass
         return
     if cmd in COMMANDS_STATS:
         import stats

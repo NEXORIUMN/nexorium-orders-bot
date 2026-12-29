@@ -881,6 +881,10 @@
         "crew"
       ],
       "message": "fortnite",
+      "chat_activation": false,
+      "chat_activation_comment": "true — активация прямо в чате GGSel: бот даёт ссылку входа Epic (epic_login_url), покупатель присылает текст страницы с кодом, бот активирует ключ на сайте ByPrice и показывает ник; ключ покупателю не показывается. Не вышло — ключ с обычной инструкцией. Проверка: /crewtest",
+      "epic_login_url": "https://www.epicgames.com/id/login/switch-account?redirect_uri=https%3A%2F%2Fwww.epicgames.com%2Fid%2Fapi%2Fredirect%3Fflow%3Dlogin%26responseType%3Dcode%26clientId%3Daf43dc71dd91452396fcdffbd7a8e8a9",
+      "chat_confirm_nick": true,
       "activation_check": "bypriceactivate",
       "activated_title": "Набор Fortnite Crew",
       "dry_run_env": "PUP_DRY_RUN",

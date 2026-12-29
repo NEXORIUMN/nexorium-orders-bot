@@ -6836,6 +6836,9 @@ def openrouter_check(link):
     /or test <ссылка> — весь путь до оплаты: заказ ROZO, реквизиты, баланс; деньги НЕ отправляет."""
     if not link:
         return openrouter.startup_report()
+    m = re.match(r"\s*(?:retry|повтор)\s+(\d+)\s*$", link, re.I)
+    if m:
+        return openrouter_retry(m.group(1))
     full = bool(re.match(r"\s*(test|тест)\b", link, re.I))
     link = openrouter.find_link(link)
     if link and full:
@@ -7045,3 +7048,27 @@ def _premium_startup_report():
         elif data:
             line += f"\nКарточка {k}: опции {[str(o.get('label') or o.get('name')) for o in data.get('options') or []]}"
     return line
+
+
+def openrouter_retry(invoice_id):
+    """/or retry <заказ> — заново оплатить заказ OpenRouter, по которому деньги НЕ уходили
+    (например, не хватило баланса или был лимит суммы). Все проверки ROZO — как в первый раз."""
+    rec = _get_record(invoice_id)
+    if not rec:
+        return f"Заказа {invoice_id} нет в журнале автовыдачи."
+    product = _config.get("ggsel_products", {}).get(str(rec.get("product_id")), {})
+    if product.get("kind") != "openrouter":
+        return f"Заказ {invoice_id} — не OpenRouter."
+    if rec.get("status") == "done":
+        return f"Заказ {invoice_id} уже выполнен."
+    if rec.get("or_stage") in OR_PAID_STAGES or rec.get("or_tx"):
+        return (f"По заказу {invoice_id} перевод уже подписан или отправлен ({rec.get('or_tx')}) — "
+                f"повторно не плачу. Проверьте: {openrouter.tx_link(rec.get('or_tx'))}")
+    if rec.get("status") in ("new", "in_progress"):
+        return f"Заказ {invoice_id} уже в работе."
+    link, credits = rec.get("or_link"), rec.get("amount")
+    if not link or not credits:
+        return f"В заказе {invoice_id} нет ссылки или суммы — нужна новая ссылка от покупателя."
+    _set_status(invoice_id, status="new", error="")
+    threading.Thread(target=_or_pay_safe, args=(invoice_id, credits, link), daemon=True).start()
+    return f"Запустил оплату заказа {invoice_id} (${float(credits):g}) заново — результат придёт отдельным сообщением."

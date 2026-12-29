@@ -4,12 +4,15 @@
     /stats                — кнопки: выбор товара (товары с заказами за последние 30 дней), затем периода
     /stats 105391677      — товар по номеру карточки GGSel → кнопки периода
     /stats 105391677 7    — сразу отчёт за 7 дней (3, 7, 14, 30 или «неделя», «2 недели», «месяц»)
+    /stats 105391677 сегодня / вчера / 27.12 — отчёт за одни сутки (00:00–24:00 по Ижевску) с разбивкой по часам
     /stats crew           — поиск товара по названию
-    /stats все 30         — все товары за 30 дней (то же: /stats 30)
+    /stats все 30         — все товары за 30 дней (то же: /stats 30); /stats вчера — все товары за вчера
+
+Время — Ижевск (UTC+4), что бы ни стояло в REPORT_TZ_HOURS: сутки с 00:00 до 24:00 по Ижевску.
 
 Что в отчёте: число заказов и сравнение с прошлым таким же периодом, оплата покупателей,
 выплата GGSel, средний чек, возвраты, автовыдача / вручную, чистая прибыль по автовыдаче
-(в USDT, как в отчёте о выдаче) и заказы по дням.
+(в USDT, как в отчёте о выдаче) и заказы по дням (за одни сутки — по часам).
 
 Откуда данные:
   • заказы, даты и товары — журнал заказов бота (orders_log.json, его ведёт pending.py);
@@ -25,7 +28,7 @@ import html
 import re
 import threading
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import pending
 
@@ -47,6 +50,25 @@ TOP_LIMIT = 15
 WEEKDAYS = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
 
 _busy = threading.Lock()
+
+IZH_HOURS = 4                            # Ижевск, UTC+4
+IZH = timezone(timedelta(hours=IZH_HOURS))
+TZ_NAME = "Ижевск, UTC+4"
+_SHIFT = timedelta(hours=IZH_HOURS - pending.TZ_HOURS)   # даты журнала (пояс отчётов) -> Ижевск
+
+
+def _dt(value):
+    """Дата из GGSel -> datetime без пояса по Ижевску."""
+    dt = pending.parse_dt(value)
+    return dt + _SHIFT if dt is not None else None
+
+
+def _now():
+    return datetime.now(IZH).replace(tzinfo=None)
+
+
+def _today():
+    return _now().date()
 
 
 # ---------------------------------------------------------------- мелочи
@@ -106,7 +128,7 @@ def _orders_between(log, start, end, pid=None):
     """[(datetime, номер заказа, запись журнала)] за [start, end], по товару pid (None / "all" — все)."""
     out = []
     for inv, rec in log.items():
-        dt = pending.parse_dt(rec.get("d"))
+        dt = _dt(rec.get("d"))
         if dt is None or not (start <= dt.date() <= end):
             continue
         if pid not in (None, "all") and str(rec.get("p") or "") != pid:
@@ -117,7 +139,7 @@ def _orders_between(log, start, end, pid=None):
 
 
 def _earliest(log):
-    dates = [pending.parse_dt(r.get("d")) for r in log.values()]
+    dates = [_dt(r.get("d")) for r in log.values()]
     dates = [d for d in dates if d is not None]
     return min(dates) if dates else None
 
@@ -125,12 +147,12 @@ def _earliest(log):
 def _products(log, days=PICK_DAYS, query=None):
     """Товары с заказами за days дней: [(номер карточки, название, заказов)], сначала популярные.
     query — поиск по названию (в журнале и в products.json)."""
-    since = pending._today() - timedelta(days=days - 1)
+    since = _today() - timedelta(days=days - 1)
     titles = _titles()
     stat = {}
     for inv, rec in log.items():
         pid = str(rec.get("p") or "")
-        dt = pending.parse_dt(rec.get("d"))
+        dt = _dt(rec.get("d"))
         if not pid or dt is None or dt.date() < since:
             continue
         cnt, name, last = stat.get(pid, (0, "", None))
@@ -154,7 +176,7 @@ def _product_name(pid, log=None):
     best, last = None, None
     for rec in (log if log is not None else pending._load_log()).values():
         if str(rec.get("p") or "") == pid and rec.get("n"):
-            dt = pending.parse_dt(rec.get("d"))
+            dt = _dt(rec.get("d"))
             if last is None or (dt and dt > last):
                 best, last = rec.get("n"), dt
     return _short(best, 60) if best else f"Карточка {pid}"
@@ -198,10 +220,10 @@ def _backfill_loop():
     while True:
         try:
             log = pending._load_log()
-            since = pending._today() - timedelta(days=BACKFILL_DAYS)
+            since = _today() - timedelta(days=BACKFILL_DAYS)
             todo = []
             for inv, rec in log.items():
-                dt = pending.parse_dt(rec.get("d"))
+                dt = _dt(rec.get("d"))
                 if dt is not None and dt.date() >= since and (_need_money(rec) or _recheck(rec)):
                     todo.append((dt, inv))
             todo.sort(reverse=True)          # сначала свежие
@@ -224,7 +246,7 @@ def _cabinet_states(start):
     since = datetime.combine(start, datetime.min.time())
     states = {}
     try:
-        for order in cab.iter_orders(since, pending.parse_dt):
+        for order in cab.iter_orders(since, _dt):
             num = str(order.get("number") or order.get("id") or "")
             if num:
                 states[num] = str(order.get("status") or "").lower()
@@ -307,12 +329,33 @@ def _delta(now, before):
     return f", {pct:+.0f}%".replace("-", "−")
 
 
-def build_report(pid, days, progress=None):
-    """Текст отчёта по товару pid ("all" — все товары) за последние days дней."""
+def _label(start, end):
+    today = _today()
+    fmt = "%d.%m.%Y" if start.year != today.year or end.year != today.year else "%d.%m"
+    if start == end:
+        word = "сегодня" if start == today else "вчера" if start == today - timedelta(days=1) else \
+            WEEKDAYS[start.weekday()].lower()
+        return f"{start:%d.%m.%Y}, {word}"
+    return f"{start.strftime(fmt)}–{end.strftime(fmt)}"
+
+
+def last_days(days):
+    """Последние days дней, включая сегодня (по Ижевску)."""
+    today = _today()
+    return today - timedelta(days=days - 1), today
+
+
+def build_report(pid, days, progress=None, start=None, end=None):
+    """Текст отчёта по товару pid ("all" — все товары) за последние days дней или за даты start..end."""
     import autodelivery
     p = pending
     p._fetch_history()                       # свежие продажи из GGSel в журнал
-    start, end = p.preset_period(str(days))
+    if start is None:
+        start, end = last_days(days)
+    days = (end - start).days + 1
+    single = days == 1
+    now = _now()
+    live = end >= now.date()                 # период ещё идёт: сравниваем с тем же временем прошлого
     prev_start, prev_end = start - timedelta(days=days), start - timedelta(days=1)
 
     log = p._load_log()
@@ -323,6 +366,10 @@ def build_report(pid, days, progress=None):
         log = p._load_log()
         cur = _orders_between(log, start, end, pid)
     prev = _orders_between(log, prev_start, prev_end, pid)
+    prev_all = prev
+    if live:                                 # прошлый период — только до того же часа и минуты
+        cut = now - timedelta(days=days)
+        prev = [x for x in prev if x[0] <= cut]
 
     cab_states, cab_err = _cabinet_states(start) if cur else (None, None)
     final_cache = p._load_cache().get("orders") or {}
@@ -339,12 +386,13 @@ def build_report(pid, days, progress=None):
         else:
             cancelled += 1
     prev_paid = sum(1 for _, inv, rec in prev if _order_state(inv, rec, None, final_cache) == "paid")
+    prev_paid_all = sum(1 for _, inv, rec in prev_all if _order_state(inv, rec, None, final_cache) == "paid")
 
     amount, payout, known = {}, {}, 0
     auto = work = manual = 0
     profit = cost = 0.0
     profit_n = loss_n = 0
-    by_day, by_product = {}, {}
+    by_day, by_hour, by_product = {}, {}, {}
     for dt, inv, rec in paid:
         a, pp, c = rec.get("a"), rec.get("pp"), _cur(rec.get("c") or "RUB")
         d = deliveries.get(inv) or {}
@@ -370,6 +418,7 @@ def build_report(pid, days, progress=None):
         else:
             manual += 1
         by_day[dt.date()] = by_day.get(dt.date(), 0) + 1
+        by_hour[dt.hour] = by_hour.get(dt.hour, 0) + 1
         key = str(rec.get("p") or "") or f"name:{rec.get('n')}"
         cnt, rub, name = by_product.get(key, (0, 0.0, rec.get("n")))
         if a is not None and c == "RUB":
@@ -377,16 +426,26 @@ def build_report(pid, days, progress=None):
         by_product[key] = (cnt + 1, rub, name)
 
     name = _product_name(pid, log)
-    label = p.period_label(start, end)
+    label = _label(start, end)
+    if single:
+        span = f"00:00–{now:%H:%M}" if live else "00:00–24:00"
+        when = f"{_esc(label)}, {span} ({TZ_NAME})"
+    else:
+        when = f"{_esc(label)} ({days} дн." + (f", по {now:%H:%M}" if live else "") + f", {TZ_NAME})"
     lines = [f"📊 <b>{_esc(name)}</b>"]
-    lines.append((f"Карточка {_esc(pid)} · " if pid != "all" else "") + f"{_esc(label)} ({days} дн., {p.TZ_LABEL})")
+    lines.append((f"Карточка {_esc(pid)} · " if pid != "all" else "") + when)
     lines.append("")
     early = _earliest(log)
     no_prev = early is not None and early.date() > prev_start
+    before = "вчера" if single and start == now.date() else (f"{prev_start:%d.%m}" if single else f"прошлые {days} дн.")
     if no_prev:
-        compare = f" (за прошлые {days} дн. данных нет)"
+        compare = f" ({before}: данных нет)"
+    elif live:
+        compare = (f" ({before} к {now:%H:%M}: {prev_paid}{_delta(len(paid), prev_paid)}"
+                   + (f"; {'за весь день' if single else 'всего'}: {prev_paid_all}" if prev_paid_all != prev_paid else "")
+                   + ")")
     else:
-        compare = f" (прошлые {days} дн.: {prev_paid}{_delta(len(paid), prev_paid)})"
+        compare = f" ({before}: {prev_paid}{_delta(len(paid), prev_paid)})"
     lines.append(f"🛒 Заказов: <b>{len(paid)}</b>{compare}")
     if amount:
         lines.append(f"💳 Оплатили покупатели: {_fmt_sums(amount)}")
@@ -434,7 +493,25 @@ def build_report(pid, days, progress=None):
             tail.append(f"…и ещё {len(rest)} товар(ов): {sum(v[0] for _, v in rest)} заказ(ов)")
 
     chart = []
-    if paid:
+    if paid and single:
+        chart.append("")
+        chart.append("🕐 <b>По часам</b>")
+        top_hour = max(by_hour.values())
+        last = now.hour if live else 23
+        h = 0
+        while h <= last:
+            cnt = by_hour.get(h, 0)
+            if cnt:
+                chart.append(f"<code>{h:02d}:00</code> {'▇' * max(1, round(cnt / top_hour * 12))} {cnt}")
+                h += 1
+                continue
+            run = h                          # часы подряд без заказов — одной строкой
+            while run + 1 <= last and not by_hour.get(run + 1):
+                run += 1
+            span = f"{h:02d}:00" if run == h else f"{h:02d}–{run:02d}"
+            chart.append(f"<code>{span}</code> · 0")
+            h = run + 1
+    elif paid:
         chart.append("")
         chart.append("📅 <b>По дням</b>")
         top_day = max(by_day.values())
@@ -450,7 +527,7 @@ def build_report(pid, days, progress=None):
     if cab_err:
         notes.append(f"ℹ️ Возвраты из кабинета не получены: {_esc(cab_err)}")
     if not cur:
-        notes.append("Заказов за этот период нет.")
+        notes.append("Заказов за этот день нет." if single else "Заказов за этот период нет.")
 
     text = "\n".join(lines + tail + chart + ([""] + notes if notes else []))
     if len(text) > 4000:                     # длинный месяц со всеми товарами — сокращаем
@@ -471,18 +548,32 @@ def _product_menu(items):
     return {"inline_keyboard": rows}
 
 
+def _day_btn(pid, day, text=None):
+    return _btn(text or f"{day:%d.%m}", f"st:d:{pid}:{day:%Y%m%d}")
+
+
 def _period_rows(pid):
+    today = _today()
     keys = [_btn(label, f"st:r:{pid}:{key}") for key, label in PERIODS]
-    return [keys[:2], keys[2:]]
+    return [[_day_btn(pid, today, "Сегодня"), _day_btn(pid, today - timedelta(days=1), "Вчера")],
+            keys[:2], keys[2:]]
 
 
 def _period_menu(pid):
     return {"inline_keyboard": _period_rows(pid) + [[_btn("↩️ Другой товар", "st:menu")]]}
 
 
-def _report_markup(pid, days):
-    return {"inline_keyboard": _period_rows(pid)
-            + [[_btn("🔄 Обновить", f"st:r:{pid}:{days}"), _btn("↩️ Другой товар", "st:menu")]]}
+def _report_markup(pid, days, day=None):
+    rows = _period_rows(pid)
+    if day is not None:                      # отчёт за сутки: соседние дни
+        nav = [_day_btn(pid, day - timedelta(days=1), f"◀ {day - timedelta(days=1):%d.%m}")]
+        if day < _today():
+            nav.append(_day_btn(pid, day + timedelta(days=1), f"{day + timedelta(days=1):%d.%m} ▶"))
+        rows = [nav] + rows
+        again = _day_btn(pid, day, "🔄 Обновить")
+    else:
+        again = _btn("🔄 Обновить", f"st:r:{pid}:{days}")
+    return {"inline_keyboard": rows + [[again, _btn("↩️ Другой товар", "st:menu")]]}
 
 
 def _picker_text(note=""):
@@ -491,7 +582,8 @@ def _picker_text(note=""):
 
 
 def _period_text(pid):
-    return f"📊 <b>{_esc(_product_name(pid))}</b>\nЗа какой период?"
+    return (f"📊 <b>{_esc(_product_name(pid))}</b>\nЗа какой период? Время — {TZ_NAME}, "
+            f"сутки с 00:00 до 24:00.\nДругой день: <code>/stats {_esc(pid if pid != 'all' else 'все')} 27.12</code>")
 
 
 def _show_picker(chat_id, mid=None, note=""):
@@ -501,11 +593,13 @@ def _show_picker(chat_id, mid=None, note=""):
         pending._send(chat_id, text, _product_menu(items))
 
 
-def _run(chat_id, mid, pid, days):
+def _run(chat_id, mid, pid, days, day=None):
+    """days — последние N дней; day — одни сутки (дата по Ижевску)."""
     if not _busy.acquire(blocking=False):
         pending._send(chat_id, "⏳ Уже считаю статистику, подождите минуту.")
         return
-    head = f"⏳ Считаю статистику: {_esc(_product_name(pid))}, {days} дн.…"
+    what = f"{day:%d.%m.%Y}" if day else f"{days} дн."
+    head = f"⏳ Считаю статистику: {_esc(_product_name(pid))}, {what}…"
     if mid:
         pending._edit(chat_id, mid, head)
     else:
@@ -521,9 +615,13 @@ def _run(chat_id, mid, pid, days):
                     last[0] = time.time()
                     pending._edit(chat_id, mid, f"{head}\nПодгружаю суммы заказов из GGSel: {done} из {total}")
 
-            text = build_report(pid, days, progress)
-            if not (mid and pending._edit(chat_id, mid, text, _report_markup(pid, days))):
-                pending._send(chat_id, text, _report_markup(pid, days))
+            if day:
+                text = build_report(pid, 1, progress, start=day, end=day)
+            else:
+                text = build_report(pid, days, progress)
+            markup = _report_markup(pid, days, day)
+            if not (mid and pending._edit(chat_id, mid, text, markup)):
+                pending._send(chat_id, text, markup)
         except Exception as e:
             print("Статистика: не удалось посчитать:", pending._hide(e)[:300])
             err = f"❗ Не удалось посчитать статистику: {_esc(pending._hide(e)[:200])}"
@@ -537,32 +635,64 @@ def _run(chat_id, mid, pid, days):
 
 # ---------------------------------------------------------------- команда и кнопки
 
+def _parse_date(text, today):
+    """«27.12», «27.12.2026», «27/12» -> дата (без года — ближайшая прошедшая) или None."""
+    m = re.fullmatch(r"(\d{1,2})[./-](\d{1,2})(?:[./-](\d{2,4}))?", text)
+    if not m:
+        return None
+    d, mth = int(m.group(1)), int(m.group(2))
+    try:
+        if m.group(3):
+            y = int(m.group(3))
+            return datetime(y + 2000 if y < 100 else y, mth, d).date()
+        day = datetime(today.year, mth, d).date()
+        return day if day <= today else datetime(today.year - 1, mth, d).date()
+    except ValueError:
+        return None
+
+
 def parse_args(args):
-    """'/stats …' -> (товар, дней, поиск). Товар: номер карточки, "all" или None; дней: число или None."""
+    """'/stats …' -> (товар, дней, сутки, поиск). Товар: номер карточки, "all" или None;
+    дней: число или None; сутки: дата или None."""
+    today = _today()
     a = " " + re.sub(r"\s+", " ", (args or "").lower()) + " "
-    days = None
-    for pattern, value in ((r" (2|две|два) ?недел[иья] ", 14), (r" недел[яюи] ", 7), (r" месяц[а]? ", 30),
-                           (r" week ", 7), (r" month ", 30)):
+    days = day = None
+    for pattern, value in ((r" (?:сегодня|today) ", 0), (r" (?:позавчера) ", 2), (r" (?:вчера|yesterday) ", 1),
+                           (r" (?:1 ?(?:день|дн|д|сутки)|день|сутки) ", 0)):
         if re.search(pattern, a):
-            days, a = value, re.sub(pattern, " ", a)
+            day, a = today - timedelta(days=value), re.sub(pattern, " ", a, count=1)
             break
-    if days is None:
+    if day is None:
+        for token in a.split():
+            got = _parse_date(token, today)
+            if got:
+                day, a = got, a.replace(f" {token} ", " ", 1)
+                break
+    if day is None:
+        for pattern, value in ((r" (2|две|два) ?недел[иья] ", 14), (r" недел[яюи] ", 7), (r" месяц[а]? ", 30),
+                               (r" week ", 7), (r" month ", 30)):
+            if re.search(pattern, a):
+                days, a = value, re.sub(pattern, " ", a)
+                break
+    if day is None and days is None:
         m = re.search(r" (\d{1,2}) ?(?:дн[яейь]*|д)? ", a)
         if m and 1 <= int(m.group(1)) <= MAX_DAYS:
             days, a = int(m.group(1)), a[:m.start()] + " " + a[m.end():]
+            if days == 1:
+                days, day = None, today
     a = a.strip()
     m = re.search(r"\d{5,}", a)
     if m:
-        return m.group(0), days, None
+        return m.group(0), days, day, None
     if a in ("все", "всё", "all", "все товары", "всё товары"):
-        return "all", days, None
+        return "all", days, day, None
     if not a:
-        return ("all" if days else None), days, None
-    return None, days, a
+        return ("all" if days or day else None), days, day, None
+    return None, days, day, a
 
 
 def handle_command(chat_id, args, reply_to=None):
-    pid, days, query = parse_args(args)
+    pid, days, day, query = parse_args(args)
     if query:
         items = _products(pending._load_log(), days=MAX_DAYS, query=query)
         if not items:
@@ -575,6 +705,12 @@ def handle_command(chat_id, args, reply_to=None):
         pid = items[0][0]
     if pid is None:
         _show_picker(chat_id)
+        return
+    if day is not None:
+        if day > _today():
+            pending._send(chat_id, f"{day:%d.%m.%Y} ещё не наступило (по Ижевску сегодня {_today():%d.%m}).")
+            return
+        _run(chat_id, None, pid, 1, day)
         return
     if days is None:
         pending._send(chat_id, _period_text(pid), _period_menu(pid))
@@ -593,6 +729,9 @@ def handle_callback(chat_id, mid, parts):
             pending._send(chat_id, _period_text(pid), _period_menu(pid))
     elif kind == "r" and len(parts) > 3 and parts[3].isdigit():
         _run(chat_id, mid, parts[2], min(int(parts[3]), MAX_DAYS))
+    elif kind == "d" and len(parts) > 3 and re.fullmatch(r"\d{8}", parts[3]):
+        day = datetime.strptime(parts[3], "%Y%m%d").date()
+        _run(chat_id, mid, parts[2], 1, min(day, _today()))
 
 
 def setup():

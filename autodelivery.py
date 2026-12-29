@@ -699,9 +699,18 @@ def start(sale, info, invoice_id, product_id):
         if not _get_record(invoice_id):
             _notify(f"ℹ️ Карточка {product_id} («{sale_name[:80]}») нет в настройках — "
                     f"выдаю как «{product.get('title', key)}» (по названию).")
+    if product.get("kind") == "fortnite_keys":
+        # В-баксы ключами: на автомате только «без входа» (и отряд); всё со входом — менеджер, уходит приветствие
+        plan = _fnk_plan(product, info)
+        if not plan["auto"]:
+            return False
+        if not byprice.configured():
+            _notify(f"⚠️ Заказ {invoice_id}: {plan['title']} без входа — ByPrice не подключён (нет BPA_API_KEY), "
+                    f"выдайте вручную.")
+            return False
     needs_g2 = product.get("kind") == "g2bulk"
     needs_pup = product.get("kind") == "packetup_code"
-    own = product.get("kind") in ("openrouter", "tg_premium")   # платим сами, ключ EpinBy не нужен
+    own = product.get("kind") in ("openrouter", "tg_premium", "fortnite_keys")   # не EpinBy
     if (needs_g2 and not g2bulk.KEY) or (needs_pup and not packetup.configured()) or \
             (not needs_g2 and not needs_pup and not own and not EPINBY_KEY):
         _notify(f"⚠️ Заказ {invoice_id}: нет ключа поставщика для «{product.get('title', '')}», "
@@ -760,6 +769,8 @@ def _deliver_safe(invoice_id, product, info, resume=None):
             _deliver_g2bulk(invoice_id, product, info, resume)
         elif product.get("kind") == "epinby_mix":
             _deliver_mix(invoice_id, product, info, resume)
+        elif product.get("kind") == "fortnite_keys":
+            _deliver_fnk(invoice_id, product, info, resume)
         elif product.get("kind") == "packetup_code":
             _deliver_packetup(invoice_id, product, info, resume)
         elif product.get("kind") == "epinby_voucher":
@@ -4513,7 +4524,7 @@ def _epic_base(invoice_id, supplier):
 def _epic_start(invoice_id, product, codes, qty, label, order_no, attempts, supplier):
     """Вместо ключа — ссылка Epic. -> True, если сообщение ушло и заказ ждёт код."""
     fn = _hooks.get("send_chat")
-    title = product.get("activated_title") or product.get("title", "Товар")
+    title = _epic_title(_get_record(invoice_id) or {}, product)
     if not fn:
         return False
     try:
@@ -4525,10 +4536,14 @@ def _epic_start(invoice_id, product, codes, qty, label, order_no, attempts, supp
                 epic_order_no=order_no, epic_attempts=attempts, epic_supplier=supplier,
                 epic_base=_epic_base(invoice_id, supplier), epic_since=time.time(), epic_seen=_chat_max_id(invoice_id),
                 epic_codes_tried=0, epic_reminded=False)
-    _notify(f"🔑 Заказ {invoice_id}: {product.get('title', 'Товар')} — ключ куплен "
+    _notify(f"🔑 Заказ {invoice_id}: {title} — {'ключи куплены' if len(codes) > 1 else 'ключ куплен'} "
             f"({', '.join(_mask(c) for c in codes)}, {supplier}), покупателю отправлена ссылка Epic. "
             f"Жду код в чате и активирую сам.")
     return True
+
+
+def _epic_title(rec, product):
+    return rec.get("fnk_title") or product.get("activated_title") or product.get("title", "Товар")
 
 
 def _epic_product(rec):
@@ -4578,7 +4593,7 @@ def _epic_new_msgs(invoice_id, rec):
 def _epic_try_code(invoice_id, rec, product, code):
     """Ключи + код Epic -> страница с ником (ничего не покупаем). Решает, что ответить покупателю."""
     import bypriceactivate
-    title = product.get("activated_title") or product.get("title", "Товар")
+    title = _epic_title(rec, product)
     link = _epic_link(product)
     act = bypriceactivate.Activation(rec.get("epic_base"))
     res = act.prepare(list(rec.get("epic_keys") or []), code)
@@ -4626,7 +4641,7 @@ def _epic_confirm(invoice_id, rec, product):
 
 
 def _epic_finish(invoice_id, rec, product, nick=None):
-    title = product.get("activated_title") or product.get("title", "Товар")
+    title = _epic_title(rec, product)
     nick = nick or rec.get("epic_nick") or "—"
     _epic_sessions.pop(invoice_id, None)
     _set_status(invoice_id, status="done", pup_codes_sent=True, activated=True, activated_at=time.time(),
@@ -4657,7 +4672,7 @@ def _epic_watch_once():
         if status not in ("await_epic", "await_epic_nick", "epic_activating"):
             continue
         product = _epic_product(rec)
-        title = product.get("activated_title") or product.get("title", "Товар")
+        title = _epic_title(rec, product)
         link = _epic_link(product)
         if status == "epic_activating":
             if time.time() - float(rec.get("epic_checked") or 0) < 8:
@@ -4743,6 +4758,226 @@ def crew_test(text):
                      + (" — сайт считает, что дело в коде Epic" if res.get("epic") else ""))
         lines.append("(тестовый ключ ненастоящий — ошибка про ключ ожидаема; важно, что сайт ответил по-человечески)")
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- Fortnite: В-баксы ключами ByPrice («без входа»)
+#
+# "kind": "fortnite_keys" — карточка с вариантами «800 V-BUCKS (БЕЗ ВХОДА)», «… (СО ВХОДОМ)», «Не нужны В-БАКСЫ»
+# и галочками (отряд, наборы, пропуска). На автомате только заказ, где всё «без входа»: В-баксы без входа и/или
+# отряд. Есть хоть что-то со входом (В-баксы со входом, набор, пропуск) — заказ целиком менеджеру.
+# Сумма В-баксов собирается из ключей ByPrice (800 / 2400 / 4500 / 12500 …) по минимальной цене, всё — одним
+# заказом ByPrice (Idempotency-Key — без дублей), затем активация через чат по коду Epic, как у отряда.
+
+_VB_RE = re.compile(r"(\d[\d\s.,]*)\s*(?:v-?bucks|в-?бакс|вбакс)", re.I)
+_UNSET = {"", "нет", "no", "none", "0", "false", "-", "не нужно", "не надо"}
+
+
+def _vb_amount(text):
+    m = _VB_RE.search(str(text or ""))
+    return int(re.sub(r"[\s.,]", "", m.group(1))) if m else None
+
+
+def _fnk_plan(product, info):
+    """Опции заказа -> {"auto", "vbucks", "crew", "qty", "title", "why"}."""
+    auto_m = str(product.get("auto_marker", "без входа")).lower()
+    login_m = str(product.get("login_marker", "со входом")).lower()
+    none_m = str(product.get("none_marker", "не нужны")).lower()
+    crew_m = str(product.get("crew_marker", "crew|отряд")).lower().split("|")
+    skip_names = str(product.get("ignore_options", "выбор активации")).lower().split("|")
+    vb, crew, login, why = 0, False, [], []
+    for name, value in _options(info or {}):
+        v = str(value or "").strip()
+        low = v.lower().replace("ё", "е")
+        if low in _UNSET or not low:
+            continue
+        if any(w and w in str(name).lower() for w in skip_names):
+            continue
+        if re.search(r"v-?bucks|в-?бакс|вбакс", low) and not any(w in low for w in crew_m) \
+                and "набор" not in low and "pack" not in low:
+            if none_m in low:
+                continue
+            if login_m in low:
+                login.append(v)
+            elif auto_m in low and _vb_amount(low):
+                vb += _vb_amount(low)
+            else:
+                login.append(v)
+        elif any(w and w in low for w in crew_m):
+            crew = True
+        else:
+            login.append(v)              # набор, пропуск, что-то ещё — только со входом
+    try:
+        qty = max(1, int(float((info or {}).get("cnt_goods") or 1)))
+    except (TypeError, ValueError):
+        qty = 1
+    parts = ([f"{vb:,} V-Bucks".replace(",", " ")] if vb else []) + (["Fortnite Crew"] if crew else [])
+    title = " + ".join(parts) or product.get("title", "Fortnite")
+    if qty > 1:
+        title = f"{title} ×{qty}"
+    if login:
+        why.append("есть позиции со входом: " + "; ".join(_PRICE_TAIL.sub("", x).strip() for x in login)[:200])
+    auto = not login and (vb > 0 or crew) and qty <= int(product.get("max_qty", 3))
+    return {"auto": auto, "vbucks": vb, "crew": crew, "qty": qty, "title": title, "why": "; ".join(why)}
+
+
+def _fnk_catalog():
+    """Ключи В-баксов в ByPrice: {количество: товар (самый дешёвый из доступных)}."""
+    out = {}
+    for it in byprice.products():
+        name = f"{it.get('display_name') or ''} {it.get('product_key') or ''}"
+        if it.get("active") is False or re.search(r"pack|набор|crew|отряд|pass|пропуск|bundle|skin", name, re.I):
+            continue
+        amount = _vb_amount(str(it.get("display_name") or "")) or _vb_amount(
+            str(it.get("product_key") or "").replace("_", " "))
+        if not amount:
+            m = re.search(r"v-?bucks?[_\s-]*(\d{3,6})", str(it.get("product_key") or ""), re.I)
+            amount = int(m.group(1)) if m else None
+        if not amount or byprice.price(it) is None:
+            continue
+        if amount not in out or (byprice.price(it) or 1e9) < (byprice.price(out[amount]) or 1e9):
+            out[amount] = it
+    return out
+
+
+def _fnk_split(amount, catalog):
+    """Самая дешёвая точная раскладка суммы на ключи: {количество: штук} или None."""
+    sizes = sorted(catalog)
+    best = {0: (0.0, {})}
+    for total in range(100, amount + 1, 100):
+        cand = None
+        for size in sizes:
+            if size <= total and (total - size) in best:
+                cost = best[total - size][0] + (byprice.price(catalog[size]) or 0)
+                if cand is None or cost < cand[0] - 1e-9:
+                    combo = dict(best[total - size][1])
+                    combo[size] = combo.get(size, 0) + 1
+                    cand = (cost, combo)
+        if cand:
+            best[total] = cand
+    return best.get(amount, (None, None))[1] if amount % 100 == 0 else None
+
+
+def _deliver_fnk(invoice_id, product, info, resume=None):
+    card_title = product.get("title", "Fortnite")
+    dry = _mix_dry(product)
+    rec = _get_record(invoice_id) or {}
+    # ключи уже получены, но покупателю не ушли — досылаем (после перезапуска / /crew)
+    if rec.get("pup_codes") and not rec.get("pup_codes_sent"):
+        _pup_send(invoice_id, product, list(rec["pup_codes"]), len(rec["pup_codes"]), rec.get("fnk_title") or card_title,
+                  rec.get("pup_order_no") or "?", "", 1, supplier="ByPrice")
+        return
+    if not rec.get("plan"):
+        plan = _fnk_plan(product, info)
+        if not plan["auto"]:
+            _set_status(invoice_id, status="manual", error=plan["why"] or "не на автомате")
+            return
+        try:
+            catalog = _fnk_catalog()
+        except Exception as e:
+            _set_status(invoice_id, status="manual", error="ByPrice: каталог не получен")
+            _notify(f"❗ Заказ {invoice_id}: {plan['title']} — каталог ByPrice не получен ({_hide(e)[:120]}). "
+                    f"Выдайте вручную или повторите /auto {invoice_id}.")
+            return
+        items, label_parts = {}, []
+        if plan["vbucks"]:
+            split = _fnk_split(plan["vbucks"], catalog)
+            if not split:
+                _set_status(invoice_id, status="manual", error="сумму не собрать из ключей ByPrice")
+                _notify(f"❗ Заказ {invoice_id}: {plan['title']} — из ключей ByPrice "
+                        f"({', '.join(str(k) for k in sorted(catalog)) or 'нет ключей'}) сумму не собрать. "
+                        f"Выдайте вручную.")
+                return
+            for size, n in sorted(split.items(), reverse=True):
+                key = str(catalog[size].get("product_key"))
+                items[key] = items.get(key, 0) + n * plan["qty"]
+                label_parts.append(f"{size}×{n * plan['qty']}")
+        if plan["crew"]:
+            crew_cfg = _config.get("ggsel_products", {}).get(str(product.get("crew_card", "105391677"))) or {}
+            try:
+                crew_item, err = _bpa_pick(crew_cfg, plan["qty"])
+            except Exception as e:
+                crew_item, err = None, f"каталог не получен ({_hide(e)[:80]})"
+            if not crew_item:
+                _set_status(invoice_id, status="manual", error=f"отряд: {err}")
+                _notify(f"❗ Заказ {invoice_id}: {plan['title']} — ключ отряда в ByPrice не найден ({err}). "
+                        f"Выдайте вручную.")
+                return
+            key = str(crew_item.get("product_key"))
+            items[key] = items.get(key, 0) + plan["qty"]
+            label_parts.append(f"Crew×{plan['qty']}")
+        prices = {str(it.get("product_key")): byprice.price(it) for it in byprice.products()}
+        if plan["crew"] and crew_item.get("product_key") not in prices:
+            prices[str(crew_item.get("product_key"))] = byprice.price(crew_item)
+        cost = sum((prices.get(k) or 0) * n for k, n in items.items())
+        unknown = any(prices.get(k) is None for k in items)
+        paid_usd, paid_kind = _steam_paid_usd(info)
+        label = f"{plan['title']} ({', '.join(label_parts)})"
+        if paid_usd and not unknown and cost > paid_usd * float(product.get("max_cost_share", 2.0)):
+            _set_status(invoice_id, status="manual", error=f"закупка {cost:.2f} > {paid_kind} {paid_usd:.2f}")
+            _notify(f"❗ Заказ {invoice_id}: {label} — закупка {cost:.2f} USDT намного больше, чем {paid_kind} "
+                    f"{paid_usd:.2f} USDT. Похоже, вариант прочитан неверно — не покупаю, выдайте вручную.")
+            return
+        if dry:
+            _set_status(invoice_id, status="dry_run")
+            _notify(f"🧪 Тест. Заказ {invoice_id}: купил бы в ByPrice {label} ≈ {cost:.2f} USDT"
+                    + (f"\nНаша {paid_kind} ≈ {paid_usd:.2f} USDT, прибыль ≈ {paid_usd - cost:.2f} USDT" if paid_usd else "")
+                    + "\nДальше — активация через чат по коду Epic. Ничего не куплено (тестовый режим).")
+            return
+        # всё про покупку записано ДО заказа: после перезапуска тот же Idempotency-Key — второго заказа не будет
+        _set_status(invoice_id, status="in_progress", plan=list(items), fnk_items=items, fnk_title=plan["title"],
+                    fnk_label=label, fnk_cost=None if unknown else cost, paid_usd=paid_usd, paid_kind=paid_kind,
+                    key_supplier="ByPrice", qty=sum(items.values()))
+        rec = _get_record(invoice_id) or {}
+    items, label = dict(rec.get("fnk_items") or {}), rec.get("fnk_label") or card_title
+    total = sum(int(n) for n in items.values())
+    public_id = rec.get("bpa_order")
+    if not public_id:
+        order, err = None, None
+        for net_try in range(NET_RETRIES):
+            try:
+                order = byprice.create_order_items(items, f"ggsel-{invoice_id}-fnk")
+                break
+            except byprice.ByPriceError as e:
+                err = e
+                if e.code != "NETWORK" and 0 < (e.status or 0) < 500:
+                    break
+                time.sleep(min(5 * 2 ** net_try, 60))
+        if order is None:
+            if err is not None and re.search(r"balance|fund|wallet|баланс|insufficient|purchasing",
+                                             f"{err.code} {err.message}", re.I):
+                _notify("💸 На балансе ByPrice не хватает денег! Пополните баланс.")
+            _set_status(invoice_id, status="manual", error=f"ByPrice: {err}"[:300])
+            _notify(f"❗ Заказ {invoice_id}: {label} — ByPrice не принял заказ ({_hide(err)[:150]}). "
+                    f"Выдайте вручную. Повтор /auto {invoice_id} безопасен: тот же заказ, второй раз не купит.")
+            return
+        public_id = order.get("public_id")
+        _set_status(invoice_id, bpa_order=public_id)
+    last = {"codes": [], "links": []}
+
+    def status_now():
+        data = byprice.get_order(public_id) or {}
+        st = str(data.get("status") or "").upper()
+        ds = data.get("deliveries") or []
+        if len([d for d in ds if d.get("code")]) < total:
+            ds = byprice.deliveries(public_id)
+        good = [d for d in ds if d.get("code")]
+        last["codes"] = [str(d["code"]).strip() for d in good]
+        last["links"] = [str(d.get("activation_url") or "") for d in good]
+        return "DONE" if len(last["codes"]) >= total else st
+
+    status = _poll(status_now, BPA_FINAL, label=f"Заказ {invoice_id}")
+    if status == "DONE":
+        codes = last["codes"]
+        _set_status(invoice_id, pup_codes=codes, pup_order_no=str(public_id), pup_codes_sent=False,
+                    bpa_links=last["links"])
+        _cost_add(invoice_id, "bpa", rec.get("fnk_cost"), "ByPrice")
+        _pup_send(invoice_id, product, codes, total, label, public_id, "", 1, supplier="ByPrice")
+        return
+    got = len(last["codes"])
+    _set_status(invoice_id, status="manual", error=f"ByPrice {public_id}: {status}, ключей {got} из {total}")
+    _notify(f"❗ Заказ {invoice_id}: {label} — ByPrice, заказ {public_id}: {status}, выдано ключей {got} из {total}. "
+            f"Проверьте заказ в кабинете ByPrice и выдайте вручную"
+            + (f" (полученные ключи: {', '.join(_mask(c) for c in last['codes'])})" if got else "") + ".")
 
 
 def _deliver_packetup(invoice_id, product, info, resume=None):
@@ -5305,6 +5540,17 @@ def _activation_watch_once():
 
 def _pup_startup_report():
     lines = []
+    for key, product in _config.get("ggsel_products", {}).items():
+        if key.startswith("_") or product.get("kind") != "fortnite_keys":
+            continue
+        mode = "🧪 тест" if _mix_dry(product) else "🟢 боевой"
+        try:
+            cat = _fnk_catalog() if byprice.configured() else {}
+            what = ", ".join(f"{k} (${byprice.price(v):.2f})" for k, v in sorted(cat.items())) or "ключей нет"
+        except Exception as e:
+            what = f"каталог не получен ({_hide(e)[:80]})"
+        lines.append(f"🎮 {product.get('title', key)} (карточка {key}): {mode}; только «без входа», ключи ByPrice: {what}; "
+                     f"активация через чат: {'включена' if _epic_chat_on(product) else 'выключена'}")
     for key, product in _config.get("ggsel_products", {}).items():
         if key.startswith("_") or product.get("kind") != "packetup_code":
             continue

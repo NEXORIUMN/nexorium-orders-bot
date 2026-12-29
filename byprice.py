@@ -185,6 +185,12 @@ def create_order(product_key, quantity, idem):
                     body={"items": [{"product_key": product_key, "quantity": int(quantity)}]}) or {}
 
 
+def create_order_items(items, idem):
+    """Несколько товаров одним заказом: {product_key: количество}."""
+    return _request("POST", "/api/v1/store/orders", idem=idem,
+                    body={"items": [{"product_key": k, "quantity": int(n)} for k, n in items.items()]}) or {}
+
+
 def get_order(public_id):
     return _get_retry(f"/api/v1/store/orders/{public_id}", tries=2) or {}
 

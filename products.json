@@ -114,8 +114,17 @@
     "need_request": true,
     "wait_days": 14
   },
+  "_epinby_blocked_comment": "Категории EpinBy, где бот ничего не берёт (EpinBy просил не использовать их для прямого пополнения). Часть названия, регистр не важен.",
+  "epinby_blocked_categories": [
+    "PUBG VOUCHER",
+    "PUBG AUTO TOPUP"
+  ],
   "uc_packs": {
-    "_comment": "Пакеты PUBG UC в EpinBy. ids - товары по порядку: основной, затем запасные. price - для выбора самой дешёвой комбинации.",
+    "_comment": "Пакеты PUBG UC. price — для выбора самой дешёвой комбинации. Покупаются в EpinBy только из категорий _ep_categories (товар ищется по количеству UC в названии); нет пакета или EpinBy отказал — MZR, затем G2Bulk. ids — старые товары, теперь только для проверки ID игрока, не покупаются.",
+    "_ep_categories": [
+      "PUBG WEB AUTO",
+      "PUBG TOPUP CARD"
+    ],
     "60": {
       "price": 0.89,
       "ids": [

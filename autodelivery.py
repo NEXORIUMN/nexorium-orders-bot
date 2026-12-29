@@ -4,9 +4,11 @@
 Как работает:
   1. main.py видит новый заказ и вызывает start(sale, info).
   2. Если товар есть в products.json, из опций заказа берутся количество UC и ID игрока.
-  3. Количество UC раскладывается на пакеты EpinBy по минимальной цене (985 = 660 + 325).
+  3. Количество UC раскладывается на пакеты по минимальной цене (985 = 660 + 325).
   4. ID проверяется в EpinBy, затем по каждому пакету создаётся заказ.
-     Не прошёл основной товар - пробуется запасной из того же списка "ids".
+     Пакеты UC берутся в EpinBy только из разрешённых категорий (products.json → uc_packs._ep_categories:
+     PUBG WEB AUTO, PUBG TOPUP CARD). Нет там такого пакета или EpinBy отказал — MZR, затем G2Bulk.
+     Категории из epinby_blocked_categories (PUBG VOUCHER, PUBG AUTO TOPUP) бот не видит совсем.
   5. Бот ждёт статус COMPLETED, пишет покупателю в чат GGSel и отчитывается в группу.
   6. Если что-то не получилось - сообщение в группу, заказ доделывается вручную.
 
@@ -107,7 +109,6 @@ WAIT_NOTICE = 20 * 60    # через сколько написать в гру�
 NET_RETRIES = 20         # повторы создания заказа при обрыве связи (тот же ключ — дубля нет), ~30 мин
 EP_DONE = {"COMPLETED", "SUCCESS", "DELIVERED", "DONE", "FULFILLED", "FINISHED", "SUCCESSFUL", "COMPLETE"}
 EP_FAILED = {"FAILED", "CANCELED", "CANCELLED", "REFUNDED", "REJECTED", "EXPIRED"}
-ALT_PRICE_LIMIT = 1.3    # запасной товар EpinBy из другой категории — не дороже основного на 30%
 
 # Тексты покупателю
 MSG_DONE = (
@@ -441,6 +442,12 @@ def _startup_announce(notify):
         report = _single_startup_report()
     except Exception as e:
         report = f"⚠️ Карточки «один товар EpinBy»: проверка не удалась ({_hide(e)[:120]})"
+    if report:
+        text += "\n\n" + report
+    try:
+        report = _uc_ep_report()
+    except Exception as e:
+        report = f"⚠️ UC в EpinBy: проверка не удалась ({_hide(e)[:120]})"
     if report:
         text += "\n\n" + report
     try:
@@ -796,7 +803,7 @@ def _deliver(invoice_id, product, info, resume=None):
     est = sum(_config["uc_packs"][str(p)]["price"] for p in plan)
 
     # проверка игрока
-    cands = [i for p in plan for i in _config["uc_packs"][str(p)]["ids"]]
+    cands = _uc_check_ids(plan)
     cands += [i for k, v in _config["uc_packs"].items() if not k.startswith("_") for i in v.get("ids", [])]
     verdict, nickname, answer = _check_player(cands, player_id, "pubg mobile")
     if verdict == "bad":
@@ -900,7 +907,7 @@ def _ep_human(err, definitive):
     return "EpinBy: " + "; ".join(dict.fromkeys(parts))
 
 
-def _buy_with_fallback(invoice_id, idx, label, ids, player_id, g2_buy, mzr_buy=None):
+def _buy_with_fallback(invoice_id, idx, label, ids, player_id, g2_buy, mzr_buy=None, ep_missing=None):
     """
     Одна часть заказа: EpinBy (основной и запасные товары) -> MZR (если mzr_buy) -> G2Bulk.
     К следующему поставщику идём, только если предыдущий часть ТОЧНО не выдал.
@@ -923,17 +930,22 @@ def _buy_with_fallback(invoice_id, idx, label, ids, player_id, g2_buy, mzr_buy=N
     rec_err = lambda key: (_get_record(invoice_id) or {}).get(f"{key}_{idx}")
     use_mzr = mzr_buy is not None and mzr.configured()
     if mark not in ("mzr", "g2"):
-        ok, _, err, definitive = _buy_ids_ex(invoice_id, idx, label, ids, player_id)
-        if ok:
-            _set_uc_part(invoice_id, idx, "ep_done")
-            return True, None, "EpinBy"
-        ep_err = _ep_human(err, definitive)
-        if not definitive:
-            return False, ep_err, None
+        if ids:
+            ok, _, err, definitive = _buy_ids_ex(invoice_id, idx, label, ids, player_id)
+            if ok:
+                _set_uc_part(invoice_id, idx, "ep_done")
+                return True, None, "EpinBy"
+            ep_err = _ep_human(err, definitive)
+            if not definitive:
+                return False, ep_err, None
+        else:
+            # товара нет в разрешённых категориях EpinBy — в EpinBy ничего не покупали, сразу дальше
+            ep_err = ep_missing or "EpinBy: товара нет"
         _set_status(invoice_id, **{f"ep_err_{idx}": ep_err})
         if use_mzr and not MZR_DRY_RUN:
             _set_uc_part(invoice_id, idx, "mzr")    # дальше — MZR, EpinBy больше не трогаем
-            _notify(f"ℹ️ Заказ {invoice_id}: {label} — в EpinBy не прошло, беру в MZR.\n{ep_err}")
+            if ids:
+                _notify(f"ℹ️ Заказ {invoice_id}: {label} — в EpinBy не прошло, беру в MZR.\n{ep_err}")
             mark = "mzr"
         elif use_mzr:
             _set_status(invoice_id, **{f"mzr_err_{idx}": "не пробовал (тестовый режим MZR_DRY_RUN=1)"})
@@ -1381,35 +1393,6 @@ def _g2_part_buy(invoice_id, idx, part, rule, player_id):
     return True, None
 
 
-_ALT_EXCLUDE = re.compile(r"\bkr\b|korea|корея|\bvn\b|vietnam|вьетнам|\btw\b|taiwan|\bjp\b|japan|india|bgmi|"
-                         r"lite|new state|battlegrounds|\bpc\b|voucher|ваучер|\bcode\b|\bкод\b", re.I)
-
-
-def _uc_alternatives(size, ids):
-    """Такой же пакет UC в других категориях EpinBy (PUBG Mobile, не региональные), дешевле — раньше."""
-    try:
-        items = _ep_topups()
-    except Exception:
-        return []
-    by_id = {int(it.get("id") or 0): it for it in items}
-    base = [float(by_id[i].get("price") or 0) for i in ids if i in by_id and by_id[i].get("price")]
-    limit = max(base) * ALT_PRICE_LIMIT if base else None
-    alts = []
-    for it in items:
-        pid = int(it.get("id") or 0)
-        cat = str(it.get("category") or "")
-        if pid in ids or "pubg" not in cat.lower() or _ALT_EXCLUDE.search(cat) or _ALT_EXCLUDE.search(str(it.get("name"))):
-            continue
-        m = _UC_RE.match(_ep_clean(it.get("name")))
-        if not m or int(re.sub(r"\s", "", m.group(1))) != int(size):
-            continue
-        price = float(it.get("price") or 0)
-        if limit is not None and price > limit:
-            continue
-        alts.append((price, pid))
-    return [pid for _, pid in sorted(alts)[:3]]
-
-
 def _part_ids(invoice_id, idx, ids, extra=None):
     """
     Список товаров EpinBy для части заказа фиксируется при первой попытке.
@@ -1427,19 +1410,26 @@ def _part_ids(invoice_id, idx, ids, extra=None):
 
 def _buy_uc_part(invoice_id, idx, size, ids, player_id):
     """
-    Один пакет UC: сначала EpinBy (основной и запасные товары), а если EpinBy его
-    ТОЧНО не выдал — G2Bulk. -> (успех, ошибка, у кого куплено)
+    Один пакет UC: EpinBy (только разрешённые категории, см. _uc_ep_ids) -> MZR -> G2Bulk.
+    -> (успех, ошибка, у кого куплено). ids из настроек больше не покупаются (старые категории).
 
     Защита от дублей:
-      * в G2Bulk идём только при «точно не выдано» (отказ или FAILED по всем товарам EpinBy);
-      * перед G2Bulk пакет помечается в состоянии ("g2"), поэтому после перезапуска бота
-        EpinBy по этому пакету больше не вызывается;
-      * в G2Bulk покупка подписана номером заказа и части, повтор находит прежний заказ.
+      * дальше идём только при «точно не выдано» (отказ, FAILED или пакета нет в EpinBy);
+      * перед переходом пакет помечается в состоянии ("mzr", "g2"), после перезапуска бота
+        предыдущий поставщик по этому пакету больше не вызывается;
+      * заказ, начатый до обновления, доделывается ровно по прежнему списку товаров.
     """
-    ids = _part_ids(invoice_id, idx, ids, lambda: _uc_alternatives(size, ids))
+    frozen = (_get_record(invoice_id) or {}).get(f"ids_{idx}")
+    missing = None
+    if frozen:
+        ids = [int(i) for i in frozen]
+    else:
+        ids, missing = _uc_ep_ids(size)
+        if ids:
+            ids = _part_ids(invoice_id, idx, ids)
     return _buy_with_fallback(invoice_id, idx, f"{size} UC", ids, player_id,
                               lambda: _g2_uc_buy(invoice_id, idx, size, player_id),
-                              lambda: _mzr_uc_buy(invoice_id, idx, size, player_id))
+                              lambda: _mzr_uc_buy(invoice_id, idx, size, player_id), ep_missing=missing)
 
 
 def _g2_pubg_game(fresh=False):
@@ -1538,27 +1528,7 @@ def _uc_fallback_report():
     if not (G2_UC_FALLBACK and g2bulk.KEY and EPINBY_KEY):
         return ""
     lines = []
-    # товары UC из настроек, которых больше нет в каталоге EpinBy
-    try:
-        have = {int(it.get("id") or 0) for it in _ep_topups()}
-        lost = [f"{pid} ({k} UC)" for k, v in _config.get("uc_packs", {}).items()
-                if not k.startswith("_") for pid in v.get("ids", []) if have and int(pid) not in have]
-        if lost:
-            lines.append(f"❗ Товаров UC нет в каталоге EpinBy (сняты?): {', '.join(lost)}")
-    except Exception:
-        pass
     mode = " (тест: G2BULK_DRY_RUN=1, не покупает)" if G2_DRY_RUN else ""
-    try:
-        alts = []
-        for k, v in _config.get("uc_packs", {}).items():
-            if k.startswith("_"):
-                continue
-            found = _uc_alternatives(int(k), v.get("ids", []))
-            if found:
-                alts.append(f"{k}: {', '.join(map(str, found))}")
-        lines.append("🔁 Запасные товары EpinBy (другие категории): " + ("; ".join(alts) if alts else "не найдены"))
-    except Exception:
-        pass
     lines.append(f"⏳ Ответа поставщика жду до {POLL_TIMEOUT / 3600:g} ч, к запасному перехожу только при отказе.")
     rules = {}
     for v in _config.get("ggsel_products", {}).values():
@@ -1650,8 +1620,17 @@ def _buy_ids_ex(invoice_id, idx, label, ids, player_id, server_id=None):
             f"⏳ Заказ {invoice_id}: {size} — EpinBy выполняет уже {m} мин, жду окончательного ответа "
             f"(до {POLL_TIMEOUT / 3600:g} ч). Вручную не выдавайте, чтобы не было дубля."))
         if status in EP_DONE:
-            print(f"Заказ {invoice_id}: {size} выдано (товар {pid}, EpinBy #{order.get('order_id')})")
             _cost_add(invoice_id, f"ep:{idx}", _ep_price(pid, order), "EpinBy")
+            redeem = _ep_manual_redeem(order.get("order_id"))
+            if redeem is not None:
+                # деньги ушли, но вместо пополнения пришёл код: к другому поставщику не идём (двойная покупка)
+                _notify(f"❗ Заказ {invoice_id}: {size} — EpinBy #{order.get('order_id')} вместо пополнения выдал "
+                        f"код для ручной активации. На аккаунт {player_id} ничего не зачислено.\n{redeem}\n"
+                        f"Код можно отправить покупателю: активировать его он должен сам, со своего аккаунта "
+                        f"Midasbuy (за другого Midasbuy не даёт).")
+                return False, pid, (f"{size} (товар {pid}, EpinBy #{order.get('order_id')}): выдан код "
+                                    f"вместо пополнения, ничего не зачислено"), False
+            print(f"Заказ {invoice_id}: {size} выдано (товар {pid}, EpinBy #{order.get('order_id')})")
             return True, pid, None, False
         last_err = f"{size} (товар {pid}, EpinBy #{order.get('order_id')}): статус {status}"
         if status not in EP_FAILED:
@@ -1660,6 +1639,25 @@ def _buy_ids_ex(invoice_id, idx, label, ids, player_id, server_id=None):
         errors.append(last_err)
         print(f"Заказ {invoice_id}: {last_err}, пробую запасной")
     return False, None, "; ".join(errors) or last_err, True
+
+
+def _ep_manual_redeem(order_id):
+    """Заказ EpinBy выполнен, но с пометкой manual_redeem_required (код вместо пополнения)?
+    -> текст с кодом и сообщением EpinBy или None. Не удалось проверить — None (как раньше)."""
+    if not order_id:
+        return None
+    try:
+        data = epinby_get(f"/order/{order_id}")
+    except Exception as e:
+        print(f"EpinBy #{order_id}: подробности не получены:", _hide(e)[:120])
+        return None
+    flag = data.get("manual_redeem_required") if isinstance(data, dict) else None
+    if flag in (None, False, 0, "", "0", "false", "False", "no"):
+        return None
+    codes = _voucher_codes(data)
+    msg = str(data.get("manual_redeem_message") or "").strip()
+    return ((f"Код: {', '.join(codes)}" if codes else f"Ответ EpinBy: {_voucher_raw(data)}")
+            + (f"\nEpinBy пишет: {msg[:300]}" if msg and not codes else ""))
 
 
 def _poll(get_status, final, label="", notice=None, notice_after=None):
@@ -5966,17 +5964,124 @@ def _ep_cached(cache, kind, fresh):
         return items
 
 
+def _cat_norm(text):
+    """«PUBG WEB AUTO( Global pubg)» -> «pubg web auto global pubg»."""
+    return re.sub(r"[^0-9a-zа-яё]+", " ", str(text or "").lower()).strip()
+
+
+def _cat_in(category, patterns):
+    cat = _cat_norm(category)
+    return any(p and p in cat for p in (_cat_norm(x) for x in patterns or []))
+
+
+def _ep_allowed(items):
+    """Без товаров из категорий epinby_blocked_categories (products.json): там бот ничего не берёт."""
+    blocked = (_config or {}).get("epinby_blocked_categories") or []
+    if not blocked:
+        return items
+    return [it for it in items or [] if not _cat_in(it.get("category"), blocked)]
+
+
 def _ep_topups(fresh=False):
-    """Все товары-пополнения EpinBy (с кэшем на 10 минут)."""
-    return _ep_cached(_ep_catalogue, "topup", fresh)
+    """Все товары-пополнения EpinBy (с кэшем на 10 минут), кроме запрещённых категорий."""
+    return _ep_allowed(_ep_cached(_ep_catalogue, "topup", fresh))
 
 
 _ep_voucher_cache = {"ts": 0, "items": []}
 
 
 def _ep_vouchers(fresh=False):
-    """Все ваучеры (товары-коды) EpinBy, с кэшем на 10 минут."""
-    return _ep_cached(_ep_voucher_cache, "voucher", fresh)
+    """Все ваучеры (товары-коды) EpinBy, с кэшем на 10 минут, кроме запрещённых категорий."""
+    return _ep_allowed(_ep_cached(_ep_voucher_cache, "voucher", fresh))
+
+
+# ---------------------------------------------------------------- UC: разрешённые категории EpinBy
+
+def _uc_categories():
+    return list((_config or {}).get("uc_packs", {}).get("_ep_categories") or [])
+
+
+def _uc_size(name):
+    """Количество UC из названия товара EpinBy: «660 UC», «600+60 UC», «1,800 UC», «60» -> число или None."""
+    t = _ep_clean(name)
+    t = re.sub(r"(?<=\d)[\s,.](?=\d{3}(?!\d))", "", t)        # «1 800» / «1,800» -> «1800»
+    m = (re.search(r"(\d+(?:\s*\+\s*\d+)*)\s*(?:uc|юс|юси|unknown cash)\b", t)
+         or re.search(r"\b(?:uc|unknown cash)\s*(\d+(?:\s*\+\s*\d+)*)\b", t)
+         or re.fullmatch(r"(\d+(?:\s*\+\s*\d+)*)", t))
+    if not m:
+        return None
+    return sum(int(x) for x in re.findall(r"\d+", m.group(1))) or None
+
+
+def _uc_ep_items():
+    """Пакеты UC в разрешённых категориях EpinBy: {количество: [товары, дешёвые первыми]}."""
+    cats = _uc_categories()
+    result = {}
+    if not cats:
+        return result
+    for it in _ep_topups():
+        if not _cat_in(it.get("category"), cats) or it.get("price") is None:
+            continue
+        size = _uc_size(it.get("name"))
+        if size:
+            result.setdefault(size, []).append(it)
+    for items in result.values():
+        items.sort(key=lambda it: float(it.get("price") or 0))
+    return result
+
+
+def _uc_ep_ids(size):
+    """Товары EpinBy для пакета size UC. -> (список id, почему пусто)."""
+    try:
+        items = _uc_ep_items()
+    except Exception as e:
+        return [], f"EpinBy: каталог не получен ({_hide(e)[:100]})"
+    ids = [int(it["id"]) for it in items.get(int(size), [])][:3]
+    if ids:
+        return ids, None
+    return [], f"EpinBy: пакета {size} UC нет в категориях {', '.join(_uc_categories()) or '(не заданы)'}"
+
+
+def _uc_check_ids(sizes):
+    """Товары разрешённых категорий для проверки ID игрока: сначала нужные пакеты, потом остальные."""
+    try:
+        items = _uc_ep_items()
+    except Exception:
+        return []
+    out = []
+    for size in list(sizes) + sorted(items):
+        for it in items.get(int(size), []):
+            if int(it["id"]) not in out:
+                out.append(int(it["id"]))
+    return out
+
+
+def _uc_ep_report():
+    """Строка для отчёта при запуске: какие пакеты UC есть в разрешённых категориях EpinBy."""
+    cats = _uc_categories()
+    if not cats or not EPINBY_KEY:
+        return ""
+    try:
+        items = _uc_ep_items()
+        names = sorted({str(it.get("category")) for v in items.values() for it in v})
+        odd = sorted({f"{it.get('name')} [{it.get('category')}]" for it in _ep_topups()
+                      if _cat_in(it.get("category"), cats) and not _uc_size(it.get("name"))})
+    except Exception as e:
+        return f"⚠️ UC в EpinBy: каталог не получен ({_hide(e)[:120]}) — UC пойдут в MZR"
+    sizes = [k for k in _config.get("uc_packs", {}) if not k.startswith("_")]
+    have = [f"{k} (${float(items[int(k)][0].get('price') or 0):.2f})" for k in sizes if int(k) in items]
+    miss = [k for k in sizes if int(k) not in items]
+    lines = [f"🎯 UC в EpinBy — только {', '.join(cats)}: " + (", ".join(have) or "❗ пакетов нет")]
+    if miss:
+        lines.append(f"   нет в EpinBy, сразу MZR → G2Bulk: {', '.join(miss)} UC")
+    if names:
+        lines.append(f"   категории: {', '.join(names)}")
+    if odd:
+        lines.append("   ℹ️ не узнал как пакеты UC: " + "; ".join(odd)[:400])
+    blocked = _config.get("epinby_blocked_categories") or []
+    if blocked:
+        lines.append(f"   🚫 не беру у EpinBy: {', '.join(blocked)}")
+    return "\n".join(lines)
 
 
 def _ep_price(pid, order=None):
@@ -6094,6 +6199,21 @@ def _ep_category(product):
     return 0
 
 
+def _ep_pubg_default(product):
+    """Карточка PUBG без своей категории: ищем в разрешённых категориях UC (PUBG WEB AUTO, PUBG TOPUP CARD)."""
+    return bool(_uc_categories()) and not any(product.get(k) for k in (
+        "category_name", "category_id", "category_match", "category_from_product"))
+
+
+def _ep_cats(product):
+    """id категорий EpinBy, где искать товары карточки."""
+    if _ep_pubg_default(product):
+        cats = _uc_categories()
+        return {int(it.get("category_id") or 0) for it in _ep_topups() if _cat_in(it.get("category"), cats)}
+    cat = _ep_category(product)
+    return {cat} if cat else set()
+
+
 def _ep_find(product, name):
     """Название варианта -> товар EpinBy. Возвращает (товар, ошибка)."""
     want = _ep_clean((product.get("aliases") or {}).get(_ep_clean(name), name))
@@ -6101,6 +6221,17 @@ def _ep_find(product, name):
         if _ep_clean(k) == _ep_clean(name):
             want = _ep_clean(v)
     found = [it for it in _ep_topups() if _ep_clean(it.get("name")) == want]
+    if _ep_pubg_default(product):
+        # PUBG: только разрешённые категории; одинаковое название в обеих — берём дешевле
+        cats = _ep_cats(product)
+        found = sorted([it for it in found if int(it.get("category_id") or 0) in cats],
+                       key=lambda it: float(it.get("price") or 0))
+        if found:
+            return found[0], None
+        item = _ep_find_words(product, want)
+        if item:
+            return item, None
+        return None, f"«{_PRICE_TAIL.sub('', str(name)).strip()}» нет в категориях EpinBy {', '.join(_uc_categories())}"
     if product.get("category_name") or product.get("category_id") or product.get("category_match"):
         # категория задана явно — только она (у разных игр бывают одинаковые названия, например «100»)
         cat = _ep_category(product)
@@ -6139,13 +6270,13 @@ def _ep_find_words(product, want):
     Поиск по набору слов в категории товара: «Elite Strike Pass» = «Strike Pass Elite»,
     «Premium Pass» -> «Strike Pass Premium». Только если подходит ровно один товар.
     """
-    cat = _ep_category(product)
-    if not cat:
+    cats = _ep_cats(product)
+    if not cats:
         return None
     w = _words(want)
     if not w or not (w - {"pass", "pack", "the", "of"}):
         return None
-    items = [(it, _words(it.get("name"))) for it in _ep_topups() if int(it.get("category_id") or 0) == cat]
+    items = [(it, _words(it.get("name"))) for it in _ep_topups() if int(it.get("category_id") or 0) in cats]
     hits = [it for it, iw in items if w <= iw]
     if len(hits) == 1:
         return hits[0]
@@ -6218,11 +6349,13 @@ def _mix_startup_report():
         title = p.get("title", gid) + (" (🧪 тест)" if _mix_dry(p) else " (🟢 боевой)")
         try:
             cat = _ep_category(p)
-            n = len([it for it in _ep_topups() if int(it.get("category_id") or 0) == cat])
+            cats = _ep_cats(p)
+            n = len([it for it in _ep_topups() if int(it.get("category_id") or 0) in cats])
         except Exception as e:
             lines.append(f"❗ {title}: каталог EpinBy не получен: {_hide(e)[:150]}")
             continue
-        lines.append(f"• {title}: в категории EpinBy {n} товаров")
+        lines.append(f"• {title}: в категории EpinBy {n} товаров"
+                     + (f" ({', '.join(_uc_categories())}; чего нет — MZR → G2Bulk)" if _ep_pubg_default(p) else ""))
         if p.get("category_name") and not cat:
             lines.append(f"  ❗ категория «{p['category_name']}» не найдена в EpinBy")
             continue
@@ -6251,7 +6384,9 @@ def _mix_startup_report():
             lines.append(f"  пакеты: {', '.join(str(a) for a in sorted(have)) or 'нет'}"
                          + (f"; ❗ не найдены: {', '.join(lost)}" if lost else ""))
         missing = [nm for nm in p.get("check_names") or [] if _ep_find(p, nm)[0] is None]
-        if missing:
+        if missing and _ep_pubg_default(p):
+            lines.append(f"  нет в EpinBy, пойдут в MZR → G2Bulk: {', '.join(missing)}")
+        elif missing:
             lines.append(f"  ❗ не найдены: {', '.join(missing)}")
         elif p.get("check_names"):
             lines.append(f"  проверено названий: {len(p['check_names'])}, все найдены")
@@ -6284,8 +6419,7 @@ def _mix_plan(product, options, id_name):
             continue
         item, err = _ep_find(product, value)
         if item:
-            m = _UC_RE.match(_ep_clean(item.get("name")))
-            size = int(re.sub(r"\s", "", m.group(1))) if m else 0
+            size = _uc_size(item.get("name")) or 0     # «660 UC», «600+60 UC»
             if size and str(size) in _config.get("uc_packs", {}):
                 # обычный пакет UC: основной и запасные товары, а при отказе EpinBy — G2Bulk
                 plan.append({"label": f"{size} UC", "ids": _config["uc_packs"][str(size)]["ids"],
@@ -6332,6 +6466,18 @@ def _mix_plan(product, options, id_name):
                 plan.append({"label": f"{size} UC", "ids": _config["uc_packs"][str(size)]["ids"],
                              "price": packs[size], "uc": size})
             continue
+        if _ep_pubg_default(product) and (product.get("g2_fallback") or {}).get("match") == "pubg mobile":
+            # набора нет в разрешённых категориях EpinBy — берём в MZR, затем G2Bulk (только известные наборы)
+            known = {_ep_clean(n) for n in product.get("check_names") or []}
+            want = _ep_clean((product.get("aliases") or {}).get(_ep_clean(value), value))
+            for k, v in (product.get("aliases") or {}).items():
+                if _ep_clean(k) == _ep_clean(value):
+                    want = _ep_clean(v)
+            if want in known:
+                label = next(n for n in product["check_names"] if _ep_clean(n) == want)
+                plan.append({"label": label, "ids": [], "price": 0,
+                             "want": _PRICE_TAIL.sub("", str(value)).strip(), "ep_missing": f"EpinBy: {err}"})
+                continue
         raise _Manual(err)
     if not plan and product.get("amount_packs") and product.get("_title"):
         head = str(product["_title"]).split("|")[0]
@@ -6374,6 +6520,7 @@ def _deliver_mix(invoice_id, product, info, resume=None):
     est = sum(p.get("price") or 0 for p in plan)
     cands = [i for p in plan for i in p["ids"]]
     if any(p.get("uc") for p in plan) or (product.get("g2_fallback") or {}).get("match") == "pubg mobile":
+        cands = _uc_check_ids([p["uc"] for p in plan if p.get("uc")]) + cands
         cands += [i for k, v in _config["uc_packs"].items() if not k.startswith("_") for i in v.get("ids", [])]
     rule = product.get("g2_fallback") or {}
     verdict, nickname, answer = _check_player(cands, player_id, rule.get("match") or rule.get("game"))
@@ -6408,7 +6555,8 @@ def _deliver_mix(invoice_id, product, info, resume=None):
                 mzr_fn = None
             ok, err, via = _buy_with_fallback(
                 invoice_id, idx, part["label"], _part_ids(invoice_id, idx, part["ids"]), player_id,
-                lambda part=part, idx=idx: _g2_part_buy(invoice_id, idx, part, rule, player_id), mzr_fn)
+                lambda part=part, idx=idx: _g2_part_buy(invoice_id, idx, part, rule, player_id), mzr_fn,
+                ep_missing=part.get("ep_missing"))
         else:
             ok, _, err, definitive = _buy_ids_ex(invoice_id, idx, part["label"], part["ids"], player_id)
             err = None if ok else _ep_human(err, definitive)

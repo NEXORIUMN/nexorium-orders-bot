@@ -4778,19 +4778,31 @@ def _vb_amount(text):
 
 
 def _fnk_plan(product, info):
-    """Опции заказа -> {"auto", "vbucks", "crew", "qty", "title", "why"}."""
+    """
+    Опции заказа -> {"auto", "vbucks", "crew", "qty", "title", "why"}.
+    На автомате, только если отмечено «без входа» (галочка «Выбор активации: БЕЗ ВХОДА В АККАУНТ (АВТО)»,
+    activation_option) и в заказе нет ничего, что делается со входом (набор, пропуск).
+    """
     auto_m = str(product.get("auto_marker", "без входа")).lower()
     login_m = str(product.get("login_marker", "со входом")).lower()
     none_m = str(product.get("none_marker", "не нужны")).lower()
     crew_m = str(product.get("crew_marker", "crew|отряд")).lower().split("|")
-    skip_names = str(product.get("ignore_options", "выбор активации")).lower().split("|")
-    vb, crew, login, why = 0, False, [], []
+    act_names = str(product.get("activation_option", "выбор активации|активац")).lower().split("|")
+    skip_names = [w for w in str(product.get("ignore_options", "")).lower().split("|") if w]
+    vb, crew, auto_on, login, why = 0, False, False, [], []
     for name, value in _options(info or {}):
         v = str(value or "").strip()
         low = v.lower().replace("ё", "е")
-        if low in _UNSET or not low:
+        lname = str(name).lower()
+        if not low or low in _UNSET:
             continue
-        if any(w and w in str(name).lower() for w in skip_names):
+        if any(w and w in lname for w in act_names) or (auto_m in low and not _vb_amount(low)):
+            if auto_m in low or "авто" in low:
+                auto_on = True           # галочка «без входа»
+            elif login_m in low:
+                login.append(v)
+            continue
+        if any(w in lname for w in skip_names):
             continue
         if re.search(r"v-?bucks|в-?бакс|вбакс", low) and not any(w in low for w in crew_m) \
                 and "набор" not in low and "pack" not in low:
@@ -4798,8 +4810,9 @@ def _fnk_plan(product, info):
                 continue
             if login_m in low:
                 login.append(v)
-            elif auto_m in low and _vb_amount(low):
+            elif _vb_amount(low):
                 vb += _vb_amount(low)
+                auto_on = auto_on or auto_m in low     # старые варианты «… (БЕЗ ВХОДА)»
             else:
                 login.append(v)
         elif any(w and w in low for w in crew_m):
@@ -4814,9 +4827,11 @@ def _fnk_plan(product, info):
     title = " + ".join(parts) or product.get("title", "Fortnite")
     if qty > 1:
         title = f"{title} ×{qty}"
+    if not auto_on:
+        why.append("не отмечено «без входа» — выполняется со входом")
     if login:
         why.append("есть позиции со входом: " + "; ".join(_PRICE_TAIL.sub("", x).strip() for x in login)[:200])
-    auto = not login and (vb > 0 or crew) and qty <= int(product.get("max_qty", 3))
+    auto = auto_on and not login and (vb > 0 or crew) and qty <= int(product.get("max_qty", 3))
     return {"auto": auto, "vbucks": vb, "crew": crew, "qty": qty, "title": title, "why": "; ".join(why)}
 
 

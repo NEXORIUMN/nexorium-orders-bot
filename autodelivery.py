@@ -7374,21 +7374,41 @@ def _deliver_mix(invoice_id, product, info, resume=None):
 # подробности и защита от двойной оплаты в openrouter.py.
 
 OR_FEE = float(os.getenv("OPENROUTER_FEE", "0.05") or 0.05)   # комиссия OpenRouter, уже в сумме ссылки
+# Кто платит 5% OpenRouter. "1" (по умолчанию, как в описании карточки): 1 единица = $1 суммы в ссылке Coinbase,
+# т.е. количество в заказе = сумма к оплате в ссылке (кредитов на 5% меньше). "0": 1 единица = $1 кредитов.
+OR_FEE_ON_BUYER = os.getenv("OPENROUTER_FEE_ON_BUYER", "1").strip().lower() not in ("0", "off", "false", "no")
+OR_OVERPAY_NOTE = 1.0           # покупатель оплатил больше суммы ссылки на $1+ — сообщить в группу
 OR_LINK_WAIT_DAYS = 2           # сколько ждать ссылку от покупателя
 OR_RECEIPT_WAIT = 10 * 60       # ждать подтверждения перевода в сети
 OR_SETTLE_WAIT = 60 * 60        # ждать, пока ROZO оплатит счёт Coinbase
 OR_PAID_STAGES = ("signed", "sent", "paid")
 
+MSG_OR_LINK_FEE = (
+    "Здравствуйте! {reason}\n\n"
+    "Вы оплатили ${units:g}. Пришлите сюда, в чат, ссылку на оплату на эту сумму:\n"
+    "1. Зайдите на openrouter.ai → Settings → Credits\n"
+    "2. Выберите пополнение криптовалютой (Crypto) на ${credits:g} — Coinbase покажет к оплате ${units:g} "
+    "(OpenRouter добавляет 5% комиссии)\n"
+    "3. Скопируйте ссылку открывшейся страницы оплаты Coinbase (начинается с payments.coinbase.com) "
+    "и отправьте её сюда.\n\n"
+    "Сумма в ссылке Coinbase не должна быть больше суммы заказа. Сами ссылку не оплачивайте — оплатим мы."
+)
 MSG_OR_LINK = (
     "Здравствуйте! {reason}\n\n"
-    "Чтобы пополнить OpenRouter на ${credits:g}, пришлите сюда, в чат, ссылку на оплату:\n"
+    "Чтобы пополнить OpenRouter на ${units:g}, пришлите сюда, в чат, ссылку на оплату:\n"
     "1. Зайдите на openrouter.ai → Settings → Credits\n"
-    "2. Выберите пополнение криптовалютой (Crypto) на сумму ${credits:g}\n"
+    "2. Выберите пополнение криптовалютой (Crypto) на сумму ${units:g}\n"
     "3. Откроется страница оплаты Coinbase (адрес начинается с payments.coinbase.com) — "
     "скопируйте ссылку и отправьте её сюда.\n\n"
     "Сами ссылку не оплачивайте — оплатим мы. Coinbase покажет сумму на 5% больше — это комиссия "
     "OpenRouter, так и должно быть."
 )
+
+
+def _or_link_credits(units):
+    """Сколько кредитов взять в ссылке, чтобы сумма к оплате не превысила units (при комиссии на покупателе)."""
+    import math
+    return math.floor(float(units) / (1 + OR_FEE) * 100) / 100
 MSG_OR_DONE = (
     "✅ Ссылка оплачена! ${credits:g} зачислятся на ваш аккаунт OpenRouter в течение нескольких минут.\n"
     "Проверить баланс: openrouter.ai/settings/credits"
@@ -7450,7 +7470,10 @@ def _or_ask_link(invoice_id, credits, reason, group_note=""):
         msgs = []
     seen = max((int(m["id"]) for m in msgs if str(m.get("id") or "").isdigit()), default=0)
     _set_status(invoice_id, status="await_link", error=reason, warned_at=time.time(), seen_id=seen)
-    _send_chat(invoice_id, MSG_OR_LINK.format(reason=reason, credits=credits))
+    if OR_FEE_ON_BUYER:
+        _send_chat(invoice_id, MSG_OR_LINK_FEE.format(reason=reason, units=credits, credits=_or_link_credits(credits)))
+    else:
+        _send_chat(invoice_id, MSG_OR_LINK.format(reason=reason, units=credits))
     _notify(f"🔗 OpenRouter, заказ {invoice_id} (${credits:g}): {reason} {group_note}\n"
             f"Попросил у покупателя ссылку — оплачу, как только пришлёт.")
 
@@ -7527,7 +7550,8 @@ def _or_pay(invoice_id, credits, link):
         return
     merchant, original, total = q["merchant"], q["original"], q["total"]
     link_credits = round(original / (1 + OR_FEE), 2) if original else None
-    head = (f"OpenRouter, заказ {invoice_id}: оплачено ${credits:g} кредитов.\n"
+    head = (f"OpenRouter, заказ {invoice_id}: оплачено {credits:g} ед. "
+            f"({'= $ в ссылке, 5% на покупателе' if OR_FEE_ON_BUYER else '= $ кредитов'}).\n"
             f"Ссылка: {merchant or 'получатель не указан'}, счёт ${original} "
             f"(≈ ${link_credits} кредитов), с комиссией ROZO к оплате ${total}.")
     if merchant and "openrouter" not in merchant.lower():
@@ -7536,11 +7560,25 @@ def _or_pay(invoice_id, credits, link):
     if not original or not total:
         _or_manual(invoice_id, "ROZO не назвал сумму ссылки — не плачу.", f"\n{str(q['raw'])[:300]}")
         return
-    if abs(link_credits - credits) > 0.06:
-        _or_ask_link(invoice_id, credits, f"Ссылка на оплату создана на ${link_credits:g}, а в заказе "
-                                          f"${credits:g}. Нужна ссылка ровно на ${credits:g}.", "\n" + head)
-        return
-    if total > openrouter.MAX_USD or total > credits * (1 + OR_FEE) * 1.03 + 0.5:
+    overpaid = ""
+    if OR_FEE_ON_BUYER:
+        if original - credits > 0.10:
+            _or_ask_link(invoice_id, credits, f"Ссылка на оплату — на ${original:g}, а заказ оплачен на ${credits:g}. "
+                                              f"Сумма в ссылке не должна быть больше суммы заказа.", "\n" + head)
+            return
+        if credits - original >= OR_OVERPAY_NOTE:
+            overpaid = (f"\n⚠️ Покупатель оплатил ${credits:g}, а ссылка на ${original:g} — переплата "
+                        f"${credits - original:.2f}. Оплачиваю ссылку; разницу решите с покупателем.")
+        cap = credits * 1.03 + 0.5
+    else:
+        if abs(link_credits - credits) > 0.06:
+            _or_ask_link(invoice_id, credits, f"Ссылка на оплату создана на ${link_credits:g}, а в заказе "
+                                              f"${credits:g}. Нужна ссылка ровно на ${credits:g}.", "\n" + head)
+            return
+        cap = credits * (1 + OR_FEE) * 1.03 + 0.5
+    _set_status(invoice_id, or_original=original, or_credits=link_credits, or_note=overpaid)
+    head += overpaid
+    if total > openrouter.MAX_USD or total > cap:
         _or_manual(invoice_id, f"сумма к оплате ${total} больше допустимой — не плачу.", "\n" + head)
         return
     try:
@@ -7750,10 +7788,12 @@ def _or_after_send(invoice_id, credits):
             break
         time.sleep(20)
     if state == "settled":
-        _set_status(invoice_id, status="done", done=[f"${credits:g}"])
-        _send_chat(invoice_id, MSG_OR_DONE.format(credits=credits))
+        got = rec.get("or_credits") or credits
+        _set_status(invoice_id, status="done", done=[f"${got:g}"])
+        _send_chat(invoice_id, MSG_OR_DONE.format(credits=got))
         _send_chat(invoice_id, MSG_DONE)
-        _notify(f"✅ OpenRouter, заказ {invoice_id}: оплатил ссылку, ${credits:g} кредитов у покупателя.{info}"
+        _notify(f"✅ OpenRouter, заказ {invoice_id}: оплатил ссылку ${rec.get('or_original') or '?'}, "
+                f"${got:g} кредитов у покупателя.{info}{rec.get('or_note') or ''}"
                 + _profit_line(invoice_id) + openrouter.balance_line())
         return
     why = {"failed": "ROZO получил деньги, но не смог оплатить счёт Coinbase",
@@ -7774,7 +7814,8 @@ def openrouter_check(link):
     link = openrouter.find_link(link)
     if link and full:
         q = openrouter.quote(link)
-        credits = round(q["original"] / (1 + OR_FEE), 2) if q["original"] else 0
+        credits = (q["original"] if OR_FEE_ON_BUYER else round(q["original"] / (1 + OR_FEE), 2)) \
+            if q["original"] else 0
         head = (f"Проверка /or test: ссылка {q['merchant'] or 'получатель не указан'}, счёт ${q['original']} "
                 f"(≈ ${credits} кредитов), к оплате ${q['total']}.")
         with openrouter._pay_lock:

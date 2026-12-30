@@ -981,7 +981,8 @@ def _stock_command(cmd, args):
         invs = re.findall(r"\d{5,}", args)[:5]
         if not invs:
             return "Напишите номер заказа GGSel: /tostock 12345678"
-        return "\n\n".join(autodelivery.stock_from_order(inv)[1] for inv in invs)
+        force = "!" in args or "force" in args.lower()
+        return "\n\n".join(autodelivery.stock_from_order(inv, force)[1] for inv in invs)
     # /stockadd [группа] <номинал> <код> [код ...]
     parts = args.split()
     keys = sorted({autodelivery._stock_key(p) for k, p in (autodelivery._config or {}).get("ggsel_products", {}).items()

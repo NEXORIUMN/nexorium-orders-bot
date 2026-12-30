@@ -3705,13 +3705,16 @@ def _ep_order_value(data, product):
     return None
 
 
-def stock_from_order(invoice_id):
+def stock_from_order(invoice_id, force=False):
     """Коды заказа, которые куплены, но не ушли покупателю, -> в запас.
     -> (итог, текст): итог "ok" — положил, "skip" — делать нечего, "retry" — не вышло, можно повторить."""
     invoice_id = str(invoice_id)
     rec = _get_record(invoice_id)
     if not rec:
         return "skip", f"Заказа {invoice_id} нет в журнале автовыдачи."
+    fn_product = _config.get("ggsel_products", {}).get(rec.get("config_key") or rec.get("product_id", "")) or {}
+    if fn_product.get("kind") in ("packetup_code", "fortnite_keys"):
+        return _fn_stock_from_order(invoice_id, rec, fn_product, force)
     status = rec.get("status")
     if status == "done":
         return "skip", f"Заказ {invoice_id}: код уже отправлен покупателю — в запас не кладу."
@@ -4505,6 +4508,135 @@ MSG_EPIC_MANUAL = ("Активация задерживается — менед
                    "(часы работы 9:00–23:00 МСК). Спор открывать не нужно 🙏")
 
 
+FN_STOCK_VB = "Fortnite V-Bucks"     # группы в запасе кодов (/stock): номинал = количество В-баксов
+FN_STOCK_CREW = "Fortnite Crew"      # номинал 1
+EPIC_GONE_EVERY = 300                # раз в 5 мин проверяем, не вернул ли покупатель деньги, пока ждём код Epic
+
+
+def _fn_key_type(code, product=None, rec=None):
+    """Ключ Fortnite -> (группа запаса, номинал) или None. VB800-… — 800 В-баксов, FNCREW-… — отряд."""
+    known = ((rec or {}).get("fn_types") or {}).get(code)
+    if known:
+        return tuple(known)
+    c = str(code or "").strip().upper()
+    m = re.match(r"VB(\d{3,6})\b", c)
+    if m:
+        return FN_STOCK_VB, int(m.group(1))
+    if c.startswith(("FNCREW", "CREW")):
+        return FN_STOCK_CREW, 1
+    if product is not None and product.get("kind") == "packetup_code":    # карточка отряда — других ключей нет
+        return FN_STOCK_CREW, 1
+    return None
+
+
+def _fn_unit_cost(rec, n):
+    costs = [c.get("usd") for c in (rec.get("costs") or {}).values()]
+    if not costs or any(c is None for c in costs) or not n:
+        return None
+    return round(sum(float(c) for c in costs) / n, 4)
+
+
+def _fn_stock_put(invoice_id, why, notify=True):
+    """Ключи заказа, которые покупатель так и не получил (не видел), — в запас для следующих заказов. -> текст."""
+    rec = _get_record(invoice_id) or {}
+    product = _epic_product(rec)
+    codes = list(rec.get("epic_keys") or rec.get("pup_codes") or [])
+    unit = rec.get("fnk_unit_usd") or {}
+    avg = _fn_unit_cost(rec, len(codes))
+    added, unknown = [], []
+    with _lock:
+        data = _stock_load()
+        have = {e.get("code"): e for e in data["items"]}
+        for code in codes:
+            kind = _fn_key_type(code, product, rec)
+            if code in have:
+                # ключ и так из запаса (взят этим заказом) — просто освобождаем
+                e = have[code]
+                if e.get("used_by") in (None, "", str(invoice_id)):
+                    e["used_by"] = e["used_at"] = None
+                    added.append((kind or (e.get("key"), e.get("value")), code))
+                continue
+            if not kind:
+                unknown.append(code)
+                continue
+            data["items"].append({"key": kind[0], "value": int(kind[1]), "code": code, "src": str(invoice_id),
+                                  "ep_order": str(rec.get("epic_order_no") or rec.get("pup_order_no") or ""),
+                                  "added": time.time(), "usd": unit.get(code, avg)})
+            added.append((kind, code))
+        if added:
+            _stock_save(data)
+    _epic_sessions.pop(invoice_id, None)
+    _set_status(invoice_id, status="stocked", error=None, stocked_at=time.time(),
+                stocked_codes=[c for _, c in added], stock_why=why)
+    lead = "" if "не активирован" in why else "Ключи покупатель не получал — "
+    text = (f"↩️ Заказ {invoice_id}: {why}. {lead}"
+            + (f"{'п' if lead else 'П'}оложил в запас: {', '.join(f'{k[1]} {_mask(c)}' if k[0] == FN_STOCK_VB else f'отряд {_mask(c)}' for k, c in added)}. "
+               f"Следующие заказы возьмут их вместо покупки (/stock)." if added else
+               ("в запас класть нечего." if lead else "В запас класть нечего.")))
+    if unknown:
+        text += (f"\n❗ Не понял, что за ключи: {', '.join(_mask(c) for c in unknown)} — добавьте вручную "
+                 f"или выдайте другим заказом.")
+    if notify:
+        _notify(text)
+    return text
+
+
+def _fn_stock_from_order(invoice_id, rec, product, force=False):
+    """/tostock по заказу Fortnite (отряд, В-баксы): ключи, которых покупатель не видел, — в запас."""
+    status = rec.get("status")
+    codes = list(rec.get("epic_keys") or rec.get("pup_codes") or [])
+    if status == "stocked":
+        return "skip", f"Заказ {invoice_id}: его ключи уже в запасе."
+    if not codes:
+        return "skip", f"Заказ {invoice_id}: ключи по нему не покупались."
+    if status == "epic_activating" or rec.get("epic_done"):
+        return "skip", f"Заказ {invoice_id}: ключи уже ушли на активацию на аккаунт покупателя — в запас не кладу."
+    shown = bool(rec.get("pup_codes_sent")) and status not in ("await_epic", "await_epic_nick")
+    if shown:
+        if not force:
+            return "skip", (f"Заказ {invoice_id}: ключ уже отправлен покупателю в чат — он мог его активировать, "
+                            f"в запас не кладу. Если деньги вернули и ключ точно не активирован: /tostock {invoice_id} !")
+        import bypriceactivate
+        used = []
+        for code in codes:
+            try:
+                chk = bypriceactivate.check_key(code, base=rec.get("epic_base"))
+            except Exception:
+                chk = {}
+            if chk.get("ok") and chk.get("done"):
+                used.append(code)
+        if used:
+            return "skip", (f"Заказ {invoice_id}: ключ(и) {', '.join(_mask(c) for c in used)} уже активированы — "
+                            f"в запас не кладу.")
+    who = "по команде /tostock" if not shown else "по команде /tostock !, ключ не активирован"
+    return "ok", _fn_stock_put(invoice_id, f"покупатель отказался от товара ({who})", notify=False)
+
+
+def _fn_stock_take(invoice_id, group, value, n):
+    """Взять из запаса n ключей группы/номинала (уже взятые этим заказом — снова они). -> список записей."""
+    with _lock:
+        free = [e for e in _stock_free(_stock_load(), group, invoice_id) if int(e.get("value") or 0) == int(value)]
+    pick = sorted(free, key=lambda e: (e.get("used_by") != str(invoice_id), float(e.get("added") or 0)))[:n]
+    if pick and _stock_reserve(group, invoice_id, [e["code"] for e in pick]):
+        return pick
+    return []
+
+
+def _epic_order_gone(invoice_id):
+    """Покупатель вернул деньги / заказ отменён? -> "refunded" | "cancelled" | None (оплачен или не узнали)."""
+    try:
+        import pending
+        get = pending._h.get("get_order_info")
+        info = get(invoice_id) if get else None
+        if not info:
+            return None
+        st = pending.classify(pending._raw_status(info))
+        return st if st in ("refunded", "cancelled") else None
+    except Exception as e:
+        print(f"Заказ {invoice_id}: статус GGSel не получен:", _hide(e)[:120])
+        return None
+
+
 def _epic_chat_on(product):
     return str(product.get("chat_activation") or "").lower() in ("1", "true", "yes", "on")
 
@@ -4696,11 +4828,18 @@ def _epic_watch_once():
             elif not st.get("ok"):
                 _set_status(inv, epic_status_fails=int(rec.get("epic_status_fails") or 0) + 1)
             continue
+        waited = time.time() - float(rec.get("epic_since") or time.time())
+        if time.time() - float(rec.get("epic_gone_checked") or 0) > EPIC_GONE_EVERY or \
+                (status == "await_epic" and waited > EPIC_WAIT_HOURS * 3600):
+            _set_status(inv, epic_gone_checked=time.time())
+            gone = _epic_order_gone(inv)
+            if gone:
+                _fn_stock_put(inv, "покупатель вернул деньги" if gone == "refunded" else "заказ отменён")
+                continue
         new = _epic_new_msgs(inv, rec)
         if new is None:
             continue
         if status == "await_epic":
-            waited = time.time() - float(rec.get("epic_since") or time.time())
             if not new:
                 if waited > EPIC_WAIT_HOURS * 3600:
                     _epic_fallback(inv, f"покупатель {EPIC_WAIT_HOURS} ч не прислал код Epic")
@@ -4893,7 +5032,7 @@ def _deliver_fnk(invoice_id, product, info, resume=None):
             _notify(f"❗ Заказ {invoice_id}: {plan['title']} — каталог ByPrice не получен ({_hide(e)[:120]}). "
                     f"Выдайте вручную или повторите /auto {invoice_id}.")
             return
-        items, label_parts = {}, []
+        items, label_parts, stock, types = {}, [], [], {}
         if plan["vbucks"]:
             split = _fnk_split(plan["vbucks"], catalog)
             if not split:
@@ -4903,31 +5042,48 @@ def _deliver_fnk(invoice_id, product, info, resume=None):
                         f"Выдайте вручную.")
                 return
             for size, n in sorted(split.items(), reverse=True):
-                key = str(catalog[size].get("product_key"))
-                items[key] = items.get(key, 0) + n * plan["qty"]
-                label_parts.append(f"{size}×{n * plan['qty']}")
+                need = n * plan["qty"]
+                took = [] if dry else _fn_stock_take(invoice_id, FN_STOCK_VB, size, need)
+                stock += took
+                for e in took:
+                    types[e["code"]] = [FN_STOCK_VB, size]
+                if need - len(took):
+                    key = str(catalog[size].get("product_key"))
+                    items[key] = items.get(key, 0) + need - len(took)
+                    types["key:" + key] = [FN_STOCK_VB, size]
+                label_parts.append(f"{size}×{need}" + (f" (из запаса {len(took)})" if took else ""))
+        crew_item = None
         if plan["crew"]:
-            crew_cfg = _config.get("ggsel_products", {}).get(str(product.get("crew_card", "105391677"))) or {}
-            try:
-                crew_item, err = _bpa_pick(crew_cfg, plan["qty"])
-            except Exception as e:
-                crew_item, err = None, f"каталог не получен ({_hide(e)[:80]})"
-            if not crew_item:
-                _set_status(invoice_id, status="manual", error=f"отряд: {err}")
-                _notify(f"❗ Заказ {invoice_id}: {plan['title']} — ключ отряда в ByPrice не найден ({err}). "
-                        f"Выдайте вручную.")
-                return
-            key = str(crew_item.get("product_key"))
-            items[key] = items.get(key, 0) + plan["qty"]
-            label_parts.append(f"Crew×{plan['qty']}")
+            took = [] if dry else _fn_stock_take(invoice_id, FN_STOCK_CREW, 1, plan["qty"])
+            stock += took
+            for e in took:
+                types[e["code"]] = [FN_STOCK_CREW, 1]
+            if plan["qty"] - len(took):
+                crew_cfg = _config.get("ggsel_products", {}).get(str(product.get("crew_card", "105391677"))) or {}
+                try:
+                    crew_item, err = _bpa_pick(crew_cfg, plan["qty"] - len(took))
+                except Exception as e:
+                    crew_item, err = None, f"каталог не получен ({_hide(e)[:80]})"
+                if not crew_item:
+                    _stock_release(invoice_id)
+                    _set_status(invoice_id, status="manual", error=f"отряд: {err}")
+                    _notify(f"❗ Заказ {invoice_id}: {plan['title']} — ключ отряда в ByPrice не найден ({err}). "
+                            f"Выдайте вручную.")
+                    return
+                key = str(crew_item.get("product_key"))
+                items[key] = items.get(key, 0) + plan["qty"] - len(took)
+                types["key:" + key] = [FN_STOCK_CREW, 1]
+            label_parts.append(f"Crew×{plan['qty']}" + (f" (из запаса {len(took)})" if took else ""))
         prices = {str(it.get("product_key")): byprice.price(it) for it in byprice.products()}
-        if plan["crew"] and crew_item.get("product_key") not in prices:
+        if crew_item is not None and crew_item.get("product_key") not in prices:
             prices[str(crew_item.get("product_key"))] = byprice.price(crew_item)
-        cost = sum((prices.get(k) or 0) * n for k, n in items.items())
-        unknown = any(prices.get(k) is None for k in items)
+        stock_usd = [e.get("usd") for e in stock]
+        cost = sum((prices.get(k) or 0) * n for k, n in items.items()) + sum(float(u or 0) for u in stock_usd)
+        unknown = any(prices.get(k) is None for k in items) or None in stock_usd
         paid_usd, paid_kind = _steam_paid_usd(info)
         label = f"{plan['title']} ({', '.join(label_parts)})"
         if paid_usd and not unknown and cost > paid_usd * float(product.get("max_cost_share", 2.0)):
+            _stock_release(invoice_id)
             _set_status(invoice_id, status="manual", error=f"закупка {cost:.2f} > {paid_kind} {paid_usd:.2f}")
             _notify(f"❗ Заказ {invoice_id}: {label} — закупка {cost:.2f} USDT намного больше, чем {paid_kind} "
                     f"{paid_usd:.2f} USDT. Похоже, вариант прочитан неверно — не покупаю, выдайте вручную.")
@@ -4939,13 +5095,22 @@ def _deliver_fnk(invoice_id, product, info, resume=None):
                     + "\nДальше — активация через чат по коду Epic. Ничего не куплено (тестовый режим).")
             return
         # всё про покупку записано ДО заказа: после перезапуска тот же Idempotency-Key — второго заказа не будет
-        _set_status(invoice_id, status="in_progress", plan=list(items), fnk_items=items, fnk_title=plan["title"],
-                    fnk_label=label, fnk_cost=None if unknown else cost, paid_usd=paid_usd, paid_kind=paid_kind,
-                    key_supplier="ByPrice", qty=sum(items.values()))
+        _set_status(invoice_id, status="in_progress", plan=list(items) or ["stock"], fnk_items=items,
+                    fnk_title=plan["title"], fnk_label=label, fnk_cost=None if unknown else cost, paid_usd=paid_usd,
+                    paid_kind=paid_kind, key_supplier="ByPrice" if items else "запас",
+                    qty=sum(items.values()) + len(stock), fnk_stock=[e["code"] for e in stock], fn_types=types,
+                    fnk_unit_usd={e["code"]: e.get("usd") for e in stock}, from_stock=[e["code"] for e in stock])
         rec = _get_record(invoice_id) or {}
     items, label = dict(rec.get("fnk_items") or {}), rec.get("fnk_label") or card_title
     total = sum(int(n) for n in items.values())
+    from_stock = list(rec.get("fnk_stock") or [])
     public_id = rec.get("bpa_order")
+    if not items:
+        # всё нашлось в запасе — ничего не покупаем
+        _set_status(invoice_id, pup_codes=from_stock, pup_order_no="запас", pup_codes_sent=False)
+        _cost_add(invoice_id, "stock", rec.get("fnk_cost"), "запас")
+        _pup_send(invoice_id, product, from_stock, len(from_stock), label, "запас", "", 1, supplier="запас")
+        return
     if not public_id:
         order, err = None, None
         for net_try in range(NET_RETRIES):
@@ -4961,8 +5126,10 @@ def _deliver_fnk(invoice_id, product, info, resume=None):
             if err is not None and re.search(r"balance|fund|wallet|баланс|insufficient|purchasing",
                                              f"{err.code} {err.message}", re.I):
                 _notify("💸 На балансе ByPrice не хватает денег! Пополните баланс.")
+            back = _stock_release(invoice_id)
             _set_status(invoice_id, status="manual", error=f"ByPrice: {err}"[:300])
             _notify(f"❗ Заказ {invoice_id}: {label} — ByPrice не принял заказ ({_hide(err)[:150]}). "
+                    + (f"Ключи из запаса ({len(back)}) вернул в запас. " if back else "") +
                     f"Выдайте вручную. Повтор /auto {invoice_id} безопасен: тот же заказ, второй раз не купит.")
             return
         public_id = order.get("public_id")
@@ -4982,13 +5149,32 @@ def _deliver_fnk(invoice_id, product, info, resume=None):
 
     status = _poll(status_now, BPA_FINAL, label=f"Заказ {invoice_id}")
     if status == "DONE":
-        codes = last["codes"]
+        codes = from_stock + last["codes"]
+        # что за ключ — из ответа ByPrice (product_key), иначе по виду ключа (VB800-…, FNCREW-…)
+        types = dict(rec.get("fn_types") or {})
+        units = dict(rec.get("fnk_unit_usd") or {})
+        try:
+            prices = {str(it.get("product_key")): byprice.price(it) for it in byprice.products()}
+        except Exception:
+            prices = {}
+        for d in (byprice.get_order(public_id) or {}).get("deliveries") or []:
+            pk, code = str(d.get("product_key") or (d.get("item") or {}).get("product_key") or ""), d.get("code")
+            if code and ("key:" + pk) in types:
+                types[str(code).strip()] = types["key:" + pk]
+                units[str(code).strip()] = prices.get(pk)
+        if len(items) == 1:                      # один вид ключей — все ключи заказа этого вида
+            pk = next(iter(items))
+            for code in last["codes"]:
+                types.setdefault(code, types.get("key:" + pk))
+                units.setdefault(code, prices.get(pk))
         _set_status(invoice_id, pup_codes=codes, pup_order_no=str(public_id), pup_codes_sent=False,
-                    bpa_links=last["links"])
-        _cost_add(invoice_id, "bpa", rec.get("fnk_cost"), "ByPrice")
-        _pup_send(invoice_id, product, codes, total, label, public_id, "", 1, supplier="ByPrice")
+                    bpa_links=last["links"], fn_types={k: v for k, v in types.items() if v}, fnk_unit_usd=units)
+        _cost_add(invoice_id, "bpa", rec.get("fnk_cost"), "ByPrice" + (" + запас" if from_stock else ""))
+        _pup_send(invoice_id, product, codes, len(codes), label, public_id, "", 1,
+                  supplier="ByPrice" + (" + запас" if from_stock else ""))
         return
     got = len(last["codes"])
+    _stock_release(invoice_id)
     _set_status(invoice_id, status="manual", error=f"ByPrice {public_id}: {status}, ключей {got} из {total}")
     _notify(f"❗ Заказ {invoice_id}: {label} — ByPrice, заказ {public_id}: {status}, выдано ключей {got} из {total}. "
             f"Проверьте заказ в кабинете ByPrice и выдайте вручную"
@@ -5020,6 +5206,22 @@ def _deliver_packetup(invoice_id, product, info, resume=None):
         _pup_send(invoice_id, product, list(rec["pup_codes"]), int(rec.get("qty") or qty), rec.get("pup_label") or title,
                   rec.get("pup_order_no") or "?", "", int(rec.get("pup_attempt") or 1))
         return
+
+    # ключ отряда из запаса (куплен под заказ, который вернули) — без новой покупки
+    if not (rec.get("bpa_started") or rec.get("bpa_order") or rec.get("pup_orders") or rec.get("pup_attempt")
+            or rec.get("pup_codes")) and not dry:
+        got = _fn_stock_take(invoice_id, FN_STOCK_CREW, 1, qty)
+        if len(got) == qty:
+            codes = [e["code"] for e in got]
+            usd = [e.get("usd") for e in got]
+            _set_status(invoice_id, status="in_progress", pup_codes=codes, pup_codes_sent=False, qty=qty,
+                        pup_label=title, pup_order_no="запас", key_supplier="запас", plan=["stock"],
+                        paid_usd=paid_usd, paid_kind=paid_kind, from_stock=codes)
+            _cost_add(invoice_id, "stock", None if None in usd else sum(float(u) for u in usd), "запас")
+            _pup_send(invoice_id, product, codes, qty, title, "запас", "", 1, supplier="запас")
+            return
+        if got:
+            _stock_release(invoice_id)          # частично не берём — покупаем всё как обычно
 
     # сначала ByPrice (bypriceactivate.pro), если он подключён и у него есть этот товар; не вышло — PacketUP HUB
     if (product.get("bpa_match") or product.get("bpa_product_key")) and byprice.configured():

@@ -9,6 +9,7 @@
 import html as html_lib
 import json
 import re
+import time
 
 BASE = "https://bypriceactivate.pro"
 LOOKUP = BASE + "/query/lookup"
@@ -434,3 +435,51 @@ def order_status(public_id, base=None, session=None):
     else:
         state = "work"
     return {"ok": True, "state": state, "nick": nick, "raw": raw}
+
+
+# ---------------------------------------------------------------- наличие активаций (Apple-сток) на странице /fortnite
+
+_STOCK_CACHE = {"t": 0.0, "data": None, "base": None}
+
+
+def _stock_kind(name):
+    """«4 500 V-Bucks» -> ("vb", 4500); «Fortnite Crew» -> ("crew", 1); остальное -> None."""
+    n = re.sub(r"\s+", " ", str(name or "")).strip()
+    m = re.search(r"(\d[\d\s.,]*)\s*(?:v-?bucks|в-?бакс)", n, re.I)
+    if m and not re.search(r"pack|набор|pass|пропуск", n, re.I):
+        return "vb", int(re.sub(r"[\s.,]", "", m.group(1)))
+    if re.search(r"\bcrew\b|отряд", n, re.I) and not re.search(r"pack|набор", n, re.I):
+        return "crew", 1
+    return None
+
+
+def activation_stock(base=None, max_age=120):
+    """Сколько активаций сайт может сделать сейчас: {("vb", 4500): 0, ("crew", 1): 410, …} или None (не прочитали).
+    Это блок «Available stock» на странице /fortnite (там же сайт пишет «временно нет свободного Apple-стока»)."""
+    base = (base or BASE).rstrip("/")
+    if _STOCK_CACHE["data"] is not None and _STOCK_CACHE["base"] == base and time.time() - _STOCK_CACHE["t"] < max_age:
+        return _STOCK_CACHE["data"]
+    try:
+        r = Activation(base)._get("/fortnite")
+        if r.status_code != 200:
+            return None
+        lines = [ln.strip() for ln in _text(r.text).split("\n") if ln.strip()]
+    except Exception:
+        return None
+    out = {}
+    for i, ln in enumerate(lines[:-1]):
+        kind = _stock_kind(ln)
+        nxt = lines[i + 1].replace(" ", "")
+        if kind and kind not in out and re.fullmatch(r"\d{1,7}", nxt):
+            out[kind] = int(nxt)
+    if not out:
+        return None
+    _STOCK_CACHE.update(t=time.time(), data=out, base=base)
+    return out
+
+
+def stock_issue(error):
+    """Ответ сайта «временно нет свободного Apple-стока, коды не использованы» — подождать, а не отдавать ключ."""
+    e = str(error or "").lower()
+    return bool(re.search(r"(нет свободного|no free|out of|not enough|недостаточно).{0,40}(сток|stock)|"
+                          r"временно нет|temporar|сток[а-я]* нет|stock.{0,20}(unavailable|empty)", e))

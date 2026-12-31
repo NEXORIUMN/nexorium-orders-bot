@@ -134,27 +134,49 @@ def sale_id(sale):
     return str(sale.get("invoice_id") or sale.get("id") or sale.get("inv") or "")
 
 
+_info_errors = {}      # заказ -> последняя ошибка GGSel при запросе подробностей (для сообщений в группу)
+
+
+def info_error(invoice_id):
+    """Почему GGSel не отдал подробности заказа: «код 500: …» или пусто."""
+    err = _info_errors.get(str(invoice_id))
+    return f" GGSel ответил: {err}." if err else ""
+
+
 def get_order_info(invoice_id):
     """Подробности заказа: реальная сумма, выплата, количество. None при ошибке."""
-    try:
-        r = requests.get(
-            f"{API_BASE}/purchase/info/{invoice_id}",
-            params={"token": get_token()},
-            headers={"Accept": "application/json"},
-            timeout=20,
-        )
-        if not r.ok:
-            print(f"Заказ {invoice_id}: подробности не получены, код {r.status_code}: {r.text[:200]}")
-            return None
-        data = r.json()
-        content = data.get("content") or None
-        if isinstance(content, dict):
+    global _token
+    for attempt in range(2):
+        try:
+            r = requests.get(
+                f"{API_BASE}/purchase/info/{invoice_id}",
+                params={"token": get_token()},
+                headers={"Accept": "application/json"},
+                timeout=20,
+            )
+            if r.status_code in (401, 403) and attempt == 0:
+                _token = None            # ключ доступа отклонён — берём новый и повторяем
+                continue
+            if not r.ok:
+                text = re.sub(r"\s+", " ", r.text or "")[:150]
+                _info_errors[str(invoice_id)] = hide(f"код {r.status_code}" + (f": {text}" if text else ""))
+                print(f"Заказ {invoice_id}: подробности не получены, код {r.status_code}: {r.text[:200]}")
+                return None
+            data = r.json()
+            content = data.get("content") or None
+            if not isinstance(content, dict):
+                msg = data.get("retdesc") or data.get("message") or data.get("error") or "пустой ответ"
+                _info_errors[str(invoice_id)] = hide(f"нет данных заказа ({str(msg)[:120]})")
+                return None
             # поля вне content (для диагностики /order ... raw)
             content["_root"] = {k: v for k, v in data.items() if k != "content"}
-        return content
-    except Exception as e:
-        print(f"Заказ {invoice_id}: подробности не получены:", hide(e)[:200])
-        return None
+            _info_errors.pop(str(invoice_id), None)
+            return content
+        except Exception as e:
+            _info_errors[str(invoice_id)] = hide(f"{type(e).__name__}: {e}")[:150]
+            print(f"Заказ {invoice_id}: подробности не получены:", hide(e)[:200])
+            return None
+    return None
 
 
 def get_order_info_retry(invoice_id, tries=4):
@@ -222,7 +244,7 @@ def process_retries(limit=5):
             queue.pop(inv)
             changed = True
             notify(f"❗ Заказ {inv}: GGSel так и не отдал подробности заказа за 3 часа — "
-                   f"автовыдача не запущена, выполните вручную (или /auto {inv}).")
+                   f"автовыдача не запущена, выполните вручную (или /auto {inv}).{info_error(inv)}")
         time.sleep(1)
     if changed:
         _retry_save(queue)
@@ -240,7 +262,7 @@ def run_auto(inv):
                 f"Посмотреть: /chat {inv}")
     info = get_order_info_retry(inv)
     if info is None:
-        return f"❌ GGSel не отдал подробности заказа {inv}, попробуйте позже."
+        return f"❌ GGSel не отдал подробности заказа {inv}, попробуйте позже.{info_error(inv)}"
     pending.record_info(inv, info)
     pid = str(info.get("item_id") or info.get("id_goods") or "")
     q = _retry_load()
@@ -612,7 +634,7 @@ def main():
                               "sale": {k: sale.get(k) for k in ("invoice_id", "id", "product", "name") if k in sale}}
                     _retry_save(q)
                     notify(f"⚠️ Заказ {inv}: GGSel не отдал подробности заказа — выдача отложена, "
-                           f"повторяю каждую минуту (вручную: /auto {inv}).")
+                           f"повторяю каждую минуту (вручную: /auto {inv}).{info_error(inv)}")
             process_retries()
             time.sleep(CHECK_EVERY)
         except Exception as e:

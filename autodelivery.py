@@ -4473,6 +4473,8 @@ EPIC_REMIND_MIN = 20          # напоминание, если код не п�
 EPIC_CONFIRM_MIN = 45         # сайт хранит вход 60 мин; после — нужен новый код
 EPIC_MAX_CODES = 5            # столько раз код «устарел/неверный» — дальше ключ с инструкцией
 EPIC_STATUS_MIN = 20          # столько ждём начисления после подтверждения
+EPIC_STOCK_EVERY = 180        # сек между проверками наличия активаций на сайте, пока его нет
+EPIC_STOCK_WAIT_H = 8         # столько ждём, пока у сайта появятся активации; дальше — менеджер
 EPIC_LINK = ("https://www.epicgames.com/id/login/switch-account?redirect_uri=https%3A%2F%2Fwww.epicgames.com"
              "%2Fid%2Fapi%2Fredirect%3Fflow%3Dlogin%26responseType%3Dcode%26clientId%3Daf43dc71dd91452396fcdffbd7a8e8a9")
 _EPIC_YES = re.compile(r"^\s*(?:да|дa|ага|верно|правильно|подтверждаю|yes|y|ok|ок|окей|\+|го|давай|он|мой)\b", re.I)
@@ -4504,6 +4506,14 @@ MSG_EPIC_WORKING = "⏳ Активирую, обычно это 1–3 минут
 MSG_EPIC_REMIND = "Жду текст со страницы Epic, чтобы активировать {title}. Ссылка для входа:\n{link}"
 MSG_EPIC_DONE = ("✅ Готово! {title} начислен на аккаунт Epic {nick}. Если в игре не видно — перезапустите Fortnite.\n\n"
                  "Подтвердите, пожалуйста, заказ и оставьте отзыв 🙏 Приятной игры! 💙")
+MSG_EPIC_STOCK = ("⏳ Код Epic принят, но «{title}» сейчас временно нельзя активировать: у платёжной системы закончился "
+                  "лимит на этот номинал (обычно это от нескольких минут до пары часов).\n\n"
+                  "Заказ закреплён за вами. Как только активация станет доступна, я напишу здесь — нужно будет ещё раз "
+                  "открыть ссылку и прислать текст со страницы Epic (код одноразовый).")
+MSG_EPIC_STOCK_FIRST = ("✅ Спасибо за покупку! Заказ «{title}» закреплён за вами.\n\n"
+                        "Активация этого номинала сейчас временно недоступна: у платёжной системы закончился лимит "
+                        "(обычно это от нескольких минут до пары часов). Как только станет доступно, я напишу здесь "
+                        "и пришлю инструкцию — пока ничего делать не нужно 🙏")
 MSG_EPIC_MANUAL = ("Активация задерживается — менеджер уже проверяет заказ и напишет вам здесь "
                    "(часы работы 9:00–23:00 МСК). Спор открывать не нужно 🙏")
 
@@ -4637,6 +4647,36 @@ def _epic_order_gone(invoice_id):
         return None
 
 
+def _epic_needs(codes, product=None, rec=None):
+    """Какие активации нужны под ключи: {("vb", 4500): 2, ("crew", 1): 1}. None — какой-то ключ не распознан."""
+    need = {}
+    for code in codes or []:
+        kind = _fn_key_type(code, product, rec)
+        if not kind:
+            return None
+        key = ("crew", 1) if kind[0] == FN_STOCK_CREW else ("vb", int(kind[1]))
+        need[key] = need.get(key, 0) + 1
+    return need
+
+
+def _epic_stock_ok(codes, base, product=None, rec=None):
+    """Хватает ли сейчас активаций на сайте под эти ключи: True / False / None (не узнали — пробуем как обычно)."""
+    import bypriceactivate
+    need = _epic_needs(codes, product, rec)
+    stock = bypriceactivate.activation_stock(base) if need else None
+    if not need or stock is None:
+        return None
+    return all(stock.get(k, 0) >= n for k, n in need.items())
+
+
+def _epic_stock_text(codes, base, product=None, rec=None):
+    import bypriceactivate
+    need = _epic_needs(codes, product, rec) or {}
+    stock = bypriceactivate.activation_stock(base) or {}
+    names = lambda k: "отряд" if k[0] == "crew" else f"{k[1]:,} V-Bucks".replace(",", " ")
+    return ", ".join(f"{names(k)}: нужно {n}, на сайте {stock.get(k, '?')}" for k, n in need.items())
+
+
 def _epic_chat_on(product):
     return str(product.get("chat_activation") or "").lower() in ("1", "true", "yes", "on")
 
@@ -4659,18 +4699,26 @@ def _epic_start(invoice_id, product, codes, qty, label, order_no, attempts, supp
     title = _epic_title(_get_record(invoice_id) or {}, product)
     if not fn:
         return False
+    base = _epic_base(invoice_id, supplier)
+    wait = _epic_stock_ok(codes, base, product, _get_record(invoice_id)) is False
     try:
-        fn(invoice_id, MSG_EPIC_START.format(title=title, link=_epic_link(product)))
+        fn(invoice_id, (MSG_EPIC_STOCK_FIRST if wait else MSG_EPIC_START).format(title=title, link=_epic_link(product)))
     except Exception as e:
         print(f"Заказ {invoice_id}: ссылка Epic не отправилась:", _hide(e)[:150])
         return False
     _set_status(invoice_id, status="await_epic", epic_keys=list(codes), epic_qty=qty, epic_label=label,
                 epic_order_no=order_no, epic_attempts=attempts, epic_supplier=supplier,
-                epic_base=_epic_base(invoice_id, supplier), epic_since=time.time(), epic_seen=_chat_max_id(invoice_id),
-                epic_codes_tried=0, epic_reminded=False)
-    _notify(f"🔑 Заказ {invoice_id}: {title} — {'ключи куплены' if len(codes) > 1 else 'ключ куплен'} "
-            f"({', '.join(_mask(c) for c in codes)}, {supplier}), покупателю отправлена ссылка Epic. "
-            f"Жду код в чате и активирую сам.")
+                epic_base=base, epic_since=time.time(), epic_seen=_chat_max_id(invoice_id),
+                epic_codes_tried=0, epic_reminded=False, epic_wait_stock=wait,
+                epic_wait_since=time.time() if wait else None)
+    bought = f"{'ключи куплены' if len(codes) > 1 else 'ключ куплен'} ({', '.join(_mask(c) for c in codes)}, {supplier})"
+    if wait:
+        _notify(f"⏳ Заказ {invoice_id}: {title} — {bought}, но у сайта активации сейчас нет мест "
+                f"({_epic_stock_text(codes, base, product, _get_record(invoice_id))}). Покупателю написал, что нужно "
+                f"подождать; как появятся — сам пришлю ему инструкцию. Ждать буду до {EPIC_STOCK_WAIT_H} ч.")
+    else:
+        _notify(f"🔑 Заказ {invoice_id}: {title} — {bought}, покупателю отправлена ссылка Epic. "
+                f"Жду код в чате и активирую сам.")
     return True
 
 
@@ -4741,6 +4789,18 @@ def _epic_try_code(invoice_id, rec, product, code):
             _epic_confirm(invoice_id, _get_record(invoice_id) or rec, product)
         return
     err = res.get("error") or "неизвестная ошибка"
+    if bypriceactivate.stock_issue(err):
+        first = not rec.get("epic_wait_stock")
+        _set_status(invoice_id, status="await_epic", epic_wait_stock=True, epic_last_error=err[:200],
+                    epic_wait_since=rec.get("epic_wait_since") or time.time())
+        _epic_sessions.pop(invoice_id, None)
+        if first or time.time() - float(rec.get("epic_stock_msg_at") or 0) > 1800:
+            _set_status(invoice_id, epic_stock_msg_at=time.time())
+            _send_chat(invoice_id, MSG_EPIC_STOCK.format(title=title))
+        if first:
+            _notify(f"⏳ Заказ {invoice_id}: сайт активации — «{err[:150]}». Ключи не тронуты; покупателю написал, "
+                    f"что нужно подождать. Как появятся места — сам попрошу новый код (жду до {EPIC_STOCK_WAIT_H} ч).")
+        return
     tried = int(rec.get("epic_codes_tried") or 0) + 1
     _set_status(invoice_id, epic_codes_tried=tried, epic_last_error=err[:200])
     if res.get("epic") and tried < EPIC_MAX_CODES:
@@ -4836,11 +4896,30 @@ def _epic_watch_once():
             if gone:
                 _fn_stock_put(inv, "покупатель вернул деньги" if gone == "refunded" else "заказ отменён")
                 continue
+        if status == "await_epic" and rec.get("epic_wait_stock"):
+            if time.time() - float(rec.get("epic_wait_since") or time.time()) > EPIC_STOCK_WAIT_H * 3600:
+                _epic_manual(inv, f"{EPIC_STOCK_WAIT_H} ч у сайта активации нет мест "
+                                  f"({_epic_stock_text(rec.get('epic_keys'), rec.get('epic_base'), product, rec)}). "
+                                  f"Ключи не использованы: можно подождать и попросить код вручную, выдать со входом "
+                                  f"или /tostock {inv} + возврат")
+                continue
+            if time.time() - float(rec.get("epic_stock_checked") or 0) > EPIC_STOCK_EVERY:
+                _set_status(inv, epic_stock_checked=time.time())
+                ok = _epic_stock_ok(rec.get("epic_keys"), rec.get("epic_base"), product, rec)
+                waited_stock = time.time() - float(rec.get("epic_wait_since") or time.time())
+                if ok or (ok is None and waited_stock > 1800):     # не прочитали наличие — через 30 мин просто пробуем
+                    _set_status(inv, epic_wait_stock=False, epic_since=time.time(), epic_reminded=False)
+                    _send_chat(inv, "✅ Активация снова доступна!\n\n" + MSG_EPIC_START.format(title=title, link=link))
+                    _notify(f"✅ Заказ {inv}: у сайта активации появились места — отправил покупателю инструкцию, "
+                            f"жду код Epic.")
+                    continue
         new = _epic_new_msgs(inv, rec)
         if new is None:
             continue
         if status == "await_epic":
             if not new:
+                if rec.get("epic_wait_stock"):
+                    continue
                 if waited > EPIC_WAIT_HOURS * 3600:
                     _epic_fallback(inv, f"покупатель {EPIC_WAIT_HOURS} ч не прислал код Epic")
                 elif waited > EPIC_REMIND_MIN * 60 and not rec.get("epic_reminded"):
@@ -5035,6 +5114,22 @@ def _deliver_fnk(invoice_id, product, info, resume=None):
         items, label_parts, stock, types = {}, [], [], {}
         if plan["vbucks"]:
             split = _fnk_split(plan["vbucks"], catalog)
+            try:
+                import bypriceactivate
+                act = bypriceactivate.activation_stock()
+            except Exception:
+                act = None
+            if act:
+                # номиналы, которые сайт может активировать прямо сейчас (Apple-сток), — если из них сумма собирается
+                live = {k: v for k, v in catalog.items() if act.get(("vb", k), 0) > 0}
+                for _ in range(len(live) + 1):
+                    alt = _fnk_split(plan["vbucks"], live) if live else None
+                    short = [k for k, n in (alt or {}).items() if act.get(("vb", k), 0) < n * plan["qty"]]
+                    if not short:
+                        break
+                    live = {k: v for k, v in live.items() if k not in short}
+                if alt and not short:
+                    split = alt
             if not split:
                 _set_status(invoice_id, status="manual", error="сумму не собрать из ключей ByPrice")
                 _notify(f"❗ Заказ {invoice_id}: {plan['title']} — из ключей ByPrice "

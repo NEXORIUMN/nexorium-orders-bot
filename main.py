@@ -250,27 +250,34 @@ def process_retries(limit=5):
         _retry_save(queue)
 
 
-def run_auto(inv):
-    """/auto 12345678 — запустить автовыдачу по заказу вручную (если не запустилась)."""
+def run_auto(inv, retry=False):
+    """/auto 12345678 — запустить автовыдачу по заказу вручную (если не запустилась).
+    /retry 12345678 — повторить заказ, где поставщик отказал (баланс, нет товара), если ничего не куплено."""
     inv = re.sub(r"\D", "", str(inv))
     if not inv:
-        return "Напишите номер заказа: /auto 12345678"
+        return "Напишите номер заказа: /retry 12345678" if retry else "Напишите номер заказа: /auto 12345678"
+    head = ""
+    if retry:
+        verdict, head = autodelivery.retry_prepare(inv)
+        if verdict != "go":
+            return head
+        head = head + "\n" if head else ""
     if autodelivery.forget_dry_run(inv):
         pass        # заказ прошёл в тестовом режиме (ничего не куплено) — запускаем заново, уже по-боевому
     elif autodelivery._get_record(inv):
         return (f"Заказ {inv} уже есть в журнале автовыдачи — повторно не запускаю, чтобы не было дубля. "
-                f"Посмотреть: /chat {inv}")
+                f"Посмотреть: /chat {inv}. Поставщик отказал (баланс, нет товара)? — /retry {inv}")
     info = get_order_info_retry(inv)
     if info is None:
-        return f"❌ GGSel не отдал подробности заказа {inv}, попробуйте позже.{info_error(inv)}"
+        return head + f"❌ GGSel не отдал подробности заказа {inv}, попробуйте позже.{info_error(inv)}"
     pending.record_info(inv, info)
     pid = str(info.get("item_id") or info.get("id_goods") or "")
     q = _retry_load()
     if q.pop(inv, None) is not None:
         _retry_save(q)
     if autodelivery.start({}, info, inv, pid):
-        return f"✅ Заказ {inv}: автовыдача запущена, результат придёт сообщением."
-    return f"Заказ {inv} (товар {pid}) не на автовыдаче — выполните вручную."
+        return head + f"✅ Заказ {inv}: автовыдача запущена, результат придёт сообщением."
+    return head + f"Заказ {inv} (товар {pid}) не на автовыдаче — выполните вручную."
 
 
 def get_product_data(product_id):

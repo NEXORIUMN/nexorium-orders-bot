@@ -196,6 +196,92 @@ def _get_record(invoice_id):
         return _load_state().get(invoice_id)
 
 
+# ---------------------------------------------------------------- /retry: повтор заказа, где поставщик отказал
+#
+# Поставщик отказал до покупки (не хватило баланса, нет товара) — заказ стоит «вручную». /retry <номер> убирает
+# прошлую попытку в архив журнала (ключ «номер#retryN», статус retried) и запускает выдачу заново. Ключи
+# идемпотентности у поставщиков получают суффикс rN (_ik): прошлый отказ, запомненный поставщиком под старым
+# ключом, не мешает новой покупке. Если по заказу уже что-то куплено или заказ в работе — не повторяем.
+
+RETRY_GEN_FILE = os.path.join(STATE_DIR, "retry_gen.json")
+_BUSY_ST = ("new", "in_progress", "await_buyer", "await_epic", "await_epic_nick", "epic_activating")
+
+
+def _retry_gen():
+    try:
+        with open(RETRY_GEN_FILE, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _ik(invoice_id):
+    """Номер заказа для ключей идемпотентности: после /retry — «номер r1», «номер r2»…"""
+    n = _retry_gen().get(str(invoice_id))
+    return f"{invoice_id}r{n}" if n else str(invoice_id)
+
+
+def retry_prepare(invoice_id):
+    """
+    Подготовить повтор заказа. -> (решение, текст): "go" — запускать выдачу заново, "stop" — нельзя (текст — почему),
+    "done" — уже сделано здесь (звёзды: свой безопасный повтор).
+    """
+    invoice_id = str(invoice_id)
+    if _config is None:
+        load_config()
+    rec = _get_record(invoice_id)
+    if not rec:
+        return "go", ""
+    product = _config.get("ggsel_products", {}).get(rec.get("config_key") or rec.get("product_id", "")) or {}
+    status = rec.get("status")
+    if product.get("kind") == "tg_stars":
+        return "done", retry_stars(invoice_id)
+    if status == "dry_run" and forget_dry_run(invoice_id):
+        return "go", ""
+    if status == "done":
+        return "stop", f"Заказ {invoice_id} уже выдан — повторять нечего."
+    if status in _BUSY_ST:
+        return "stop", (f"Заказ {invoice_id} сейчас в работе ({status}) — второй запуск может купить дважды. "
+                        f"Посмотреть: /chat {invoice_id}")
+    if status == "stocked":
+        return "stop", f"Заказ {invoice_id}: ключи по нему уже в запасе — выдайте заново вручную или /auto не нужен."
+    bought = []
+    if rec.get("costs"):
+        bought.append("закупка: " + ", ".join(f"{v.get('src') or k} {v.get('usd') if v.get('usd') is not None else '?'}$"
+                                              for k, v in rec["costs"].items()))
+    for key, what in (("bpa_order", "заказ ByPrice"), ("pup_orders", "заказ PacketUP"), ("ep_orders", "заказ EpinBy"),
+                      ("pup_codes", "ключи"), ("epic_keys", "ключи")):
+        if rec.get(key):
+            bought.append(what)
+    if rec.get("fragment_stage") in ("paying", "sent", "unknown"):
+        bought.append(f"оплата Fragment ({rec.get('fragment_stage')})")
+    if rec.get("or_stage") and rec.get("or_stage") not in ("new", "start", "quote", "failed"):
+        bought.append(f"OpenRouter ({rec.get('or_stage')})")
+    if bought:
+        return "stop", (f"Заказ {invoice_id}: по нему уже есть покупки ({'; '.join(bought)[:200]}). Повтор с нуля "
+                        f"купил бы их второй раз — выдайте остаток вручную (/chat {invoice_id}).")
+    gen = _retry_gen()
+    n = int(gen.get(invoice_id) or 0) + 1
+    with _lock:
+        state = _load_state()
+        old = state.pop(invoice_id, None)
+        if old is not None:
+            old = dict(old, status="retried", retried_at=time.time())
+            state[f"{invoice_id}#retry{n}"] = old
+        _save_state(state)
+    gen[invoice_id] = n
+    try:
+        tmp = RETRY_GEN_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(gen, f)
+        os.replace(tmp, RETRY_GEN_FILE)
+    except Exception as e:
+        return "stop", f"Заказ {invoice_id}: не смог сохранить номер повтора ({_hide(e)[:100]}) — не запускаю."
+    why = str(rec.get("error") or "")[:150]
+    return "go", f"♻️ Заказ {invoice_id}: прошлая попытка ({why or status}) — в архив, запускаю выдачу заново (повтор №{n})."
+
+
 # ---------------------------------------------------------------- чистая прибыль
 #
 # В отчёт о каждой автоматической выдаче добавляется строка «💰 Чистая прибыль»:
@@ -1000,7 +1086,7 @@ def _mzr_buy_one(invoice_id, slot, kind, offer, player_id):
     второй раз не покупаем. Если исход неясен — только ручная проверка.
     """
     name = str(offer.get("title") or offer.get("id"))
-    comment = f"ggsel-{invoice_id}-{slot}"[:50]
+    comment = f"ggsel-{_ik(invoice_id)}-{slot}"[:50]
     parts = dict((_get_record(invoice_id) or {}).get("mzr_parts") or {})
     part = parts.get(str(slot)) or {}
     oid = part.get("order_id")
@@ -1028,7 +1114,7 @@ def _mzr_buy_one(invoice_id, slot, kind, offer, player_id):
                 parts[str(slot)] = {}
                 _set_status(invoice_id, mzr_parts=parts)
                 if e.no_money:
-                    _notify("💸 На балансе MZR не хватает денег! Пополните баланс.")
+                    _notify("💸 На балансе MZR не хватает денег! Пополните баланс и повторите заказ: /retry <номер>.")
                     return False, "мало денег на балансе MZR", True
                 return False, f"{name}: {_hide(e.message)[:200]}", True
             # исход неизвестен: ищем заказ по подписи
@@ -1601,7 +1687,7 @@ def _buy_ids_ex(invoice_id, idx, label, ids, player_id, server_id=None):
     last_err = "нет товаров"
     errors = []
     for pid in ids:
-        key = f"ggsel-{invoice_id}-{idx}-{pid}"
+        key = f"ggsel-{_ik(invoice_id)}-{idx}-{pid}"
         body = {"product_id": pid, "qty": 1, "player_id": player_id}
         if server_id:
             body["server_id"] = server_id
@@ -1612,7 +1698,7 @@ def _buy_ids_ex(invoice_id, idx, label, ids, player_id, server_id=None):
                 break
             except EpinbyError as e:
                 if e.code == "INSUFFICIENT_FUNDS":
-                    _notify("💸 На балансе EpinBy не хватает денег! Пополните баланс.")
+                    _notify("💸 На балансе EpinBy не хватает денег! Пополните баланс и повторите заказ: /retry <номер>.")
                     return False, pid, "; ".join(errors + ["мало денег на балансе EpinBy"]), True
                 last_err = f"{size} (товар {pid}): {e.code} {e.message}"
                 break
@@ -1939,7 +2025,7 @@ def stuck_report(hours=24, fix=False):
         if now - float(rec.get("ts") or 0) > hours * 3600:
             continue
         status = rec.get("status")
-        if status in ("done", "dry_run", None):
+        if status in ("done", "dry_run", "retried", None) or "#" in str(inv):
             continue
         product = _config.get("ggsel_products", {}).get(rec.get("config_key") or rec.get("product_id", "")) or {}
         kind = product.get("kind")
@@ -2289,11 +2375,11 @@ def _deliver_stars_epinby(invoice_id, username, amount):
     order, err = None, None
     for attempt in range(3):
         try:
-            order = epinby_post("/telegram-stars/order", body, idem_key=f"ggsel-{invoice_id}-stars")
+            order = epinby_post("/telegram-stars/order", body, idem_key=f"ggsel-{_ik(invoice_id)}-stars")
             break
         except EpinbyError as e:
             if e.code == "INSUFFICIENT_FUNDS":
-                _notify("💸 На балансе EpinBy не хватает денег! Пополните баланс.")
+                _notify("💸 На балансе EpinBy не хватает денег! Пополните баланс и повторите заказ: /retry <номер>.")
             err = f"{e.code} {e.message}"
             break
         except Exception as e:
@@ -2538,11 +2624,11 @@ def _deliver_steam(invoice_id, product, info, resume=None):
     for attempt in range(NET_RETRIES):
         try:
             order = epinby_post("/steam-topup/order", dict(body, steam_login=login),
-                                idem_key=f"ggsel-{invoice_id}-steam")
+                                idem_key=f"ggsel-{_ik(invoice_id)}-steam")
             break
         except EpinbyError as e:
             if e.code == "INSUFFICIENT_FUNDS":
-                _notify("💸 На балансе EpinBy не хватает денег! Пополните баланс.")
+                _notify("💸 На балансе EpinBy не хватает денег! Пополните баланс и повторите заказ: /retry <номер>.")
             err = f"{e.code} {e.message}"
             if e.code == "IDEMPOTENCY_CONFLICT" or (e.http_status or 0) >= 500:
                 err = f"{UNSURE} {err} — заказ в EpinBy мог создаться, проверьте перед ручной выдачей"
@@ -3229,7 +3315,7 @@ def _pup_buy_code(invoice_id, idx, value, item):
         return [], slot.get("order_no"), slot.get("err") or "PacketUP отказал", True
     if not sku:
         return [], None, "нет товара PacketUP для этого номинала", True
-    idem = f"ggsel-{invoice_id}-v{idx}-{value}-pup"
+    idem = f"ggsel-{_ik(invoice_id)}-v{idx}-{value}-pup"
     oid = slot.get("order_id")
     if not oid:
         slot.update(sku=sku, started=slot.get("started") or time.time())
@@ -3244,7 +3330,7 @@ def _pup_buy_code(invoice_id, idx, value, item):
                 network = e.code == "NETWORK" or (e.status or 0) >= 500 or e.status == 429
                 if not network:
                     if "balance" in str(e.code).lower() or "fund" in str(e.code).lower():
-                        _notify("💸 На балансе PacketUP HUB не хватает денег! Пополните баланс.")
+                        _notify("💸 На балансе PacketUP HUB не хватает денег! Пополните баланс и повторите заказ: /retry <номер>.")
                     break
                 time.sleep(min(5 * 2 ** attempt, 60))
         if order is None:
@@ -3293,8 +3379,8 @@ def _g2_buy_code(invoice_id, idx, value, item):
     """Купить один код в G2Bulk. Покупка помечается в журнале ДО запроса: после перезапуска бот найдёт тот же
     заказ (ключ идемпотентности G2Bulk живёт 30 мин, дальше — поиск по подписи в истории), без второй покупки.
     -> (коды, номер заказа G2Bulk, ошибка)."""
-    desc = f"ggsel-{invoice_id}-v{idx}-{value}"
-    key = g2bulk.idem_key("voucher", invoice_id, idx, value)
+    desc = f"ggsel-{_ik(invoice_id)}-v{idx}-{value}"
+    key = g2bulk.idem_key("voucher", _ik(invoice_id), idx, value)
     g2 = dict((_get_record(invoice_id) or {}).get("g2_buy") or {})
     slot = dict(g2.get(str(idx)) or {})
     pid = slot.get("product_id") or (item or {}).get("id")
@@ -3330,7 +3416,7 @@ def _g2_buy_code(invoice_id, idx, value, item):
                 err, network = e.message, e.network
                 if not e.network:
                     if e.no_money:
-                        _notify("💸 На балансе G2Bulk не хватает денег! Пополните баланс.")
+                        _notify("💸 На балансе G2Bulk не хватает денег! Пополните баланс и повторите заказ: /retry <номер>.")
                     break
                 time.sleep(min(5 * 2 ** attempt, 60))
         if data is None:
@@ -4142,7 +4228,7 @@ def _deliver_voucher_main(invoice_id, product, info, resume=None):
         pid = int(ep_started.get(str(idx)) or item["id"])   # после перезапуска — тот же товар EpinBy
         ep_started[str(idx)] = pid
         _set_status(invoice_id, ep_try=dict(ep_started))
-        key = f"ggsel-{invoice_id}-v{idx}-{value}"   # тот же ключ после перезапуска — тот же заказ, без дубля
+        key = f"ggsel-{_ik(invoice_id)}-v{idx}-{value}"   # тот же ключ после перезапуска — тот же заказ, без дубля
         order, net_fail = None, False
         for attempt in range(NET_RETRIES):
             try:
@@ -4150,7 +4236,7 @@ def _deliver_voucher_main(invoice_id, product, info, resume=None):
                 break
             except EpinbyError as e:
                 if e.code == "INSUFFICIENT_FUNDS":
-                    _notify("💸 На балансе EpinBy не хватает денег! Пополните баланс.")
+                    _notify("💸 На балансе EpinBy не хватает денег! Пополните баланс и повторите заказ: /retry <номер>.")
                 err = f"{e.code} {e.message}"
                 net_fail = False
                 break
@@ -4343,7 +4429,7 @@ PUP_RETRY_MINUTES = 60      # по умолчанию; в карточке — o
 
 def _pup_idem(invoice_id, attempt):
     """Ключ идемпотентности попытки: тот же номер попытки — тот же заказ PacketUP (без дубля после перезапуска)."""
-    return f"ggsel-{invoice_id}-pup" if attempt <= 1 else f"ggsel-{invoice_id}-pup-{attempt}"
+    return f"ggsel-{_ik(invoice_id)}-pup" if attempt <= 1 else f"ggsel-{_ik(invoice_id)}-pup-{attempt}"
 
 
 def _pup_next_attempt(rec):
@@ -5109,7 +5195,7 @@ def _deliver_fnk(invoice_id, product, info, resume=None):
         except Exception as e:
             _set_status(invoice_id, status="manual", error="ByPrice: каталог не получен")
             _notify(f"❗ Заказ {invoice_id}: {plan['title']} — каталог ByPrice не получен ({_hide(e)[:120]}). "
-                    f"Выдайте вручную или повторите /auto {invoice_id}.")
+                    f"Выдайте вручную или повторите /retry {invoice_id}.")
             return
         items, label_parts, stock, types = {}, [], [], {}
         if plan["vbucks"]:
@@ -5210,7 +5296,7 @@ def _deliver_fnk(invoice_id, product, info, resume=None):
         order, err = None, None
         for net_try in range(NET_RETRIES):
             try:
-                order = byprice.create_order_items(items, f"ggsel-{invoice_id}-fnk")
+                order = byprice.create_order_items(items, f"ggsel-{_ik(invoice_id)}-fnk")
                 break
             except byprice.ByPriceError as e:
                 err = e
@@ -5220,12 +5306,12 @@ def _deliver_fnk(invoice_id, product, info, resume=None):
         if order is None:
             if err is not None and re.search(r"balance|fund|wallet|баланс|insufficient|purchasing",
                                              f"{err.code} {err.message}", re.I):
-                _notify("💸 На балансе ByPrice не хватает денег! Пополните баланс.")
+                _notify("💸 На балансе ByPrice не хватает денег! Пополните баланс и повторите заказ: /retry <номер>.")
             back = _stock_release(invoice_id)
             _set_status(invoice_id, status="manual", error=f"ByPrice: {err}"[:300])
             _notify(f"❗ Заказ {invoice_id}: {label} — ByPrice не принял заказ ({_hide(err)[:150]}). "
                     + (f"Ключи из запаса ({len(back)}) вернул в запас. " if back else "") +
-                    f"Выдайте вручную. Повтор /auto {invoice_id} безопасен: тот же заказ, второй раз не купит.")
+                    f"Пополните баланс / дождитесь товара и повторите: /retry {invoice_id} (ничего не куплено).")
             return
         public_id = order.get("public_id")
         _set_status(invoice_id, bpa_order=public_id)
@@ -5397,7 +5483,7 @@ def _deliver_packetup(invoice_id, product, info, resume=None):
                 err = f"{e.code} {e.message}"
                 if e.code != "NETWORK" and (e.status or 0) < 500:
                     if "balance" in str(e.code).lower() or "fund" in str(e.code).lower():
-                        _notify("💸 На балансе PacketUP HUB не хватает денег! Пополните баланс.")
+                        _notify("💸 На балансе PacketUP HUB не хватает денег! Пополните баланс и повторите заказ: /retry <номер>.")
                     break
                 time.sleep(min(5 * 2 ** net_try, 120))
         if order is None:
@@ -5555,7 +5641,7 @@ def _bpa_try(invoice_id, product, qty, paid_usd, paid_kind, dry, resume):
         order, err = None, None
         for net_try in range(NET_RETRIES):
             try:
-                order = byprice.create_order(key, qty, f"ggsel-{invoice_id}-bpa")
+                order = byprice.create_order(key, qty, f"ggsel-{_ik(invoice_id)}-bpa")
                 break
             except byprice.ByPriceError as e:
                 err = e
@@ -5569,7 +5655,7 @@ def _bpa_try(invoice_id, product, qty, paid_usd, paid_kind, dry, resume):
                 # ByPrice отказал (баланс, наличие…) — денег не списал, покупаем у PacketUP
                 _set_status(invoice_id, bpa_failed=f"{err.code} {err.message}"[:200], key_supplier="PacketUP HUB")
                 if re.search(r"balance|fund|wallet|баланс|insufficient|purchasing", f"{err.code} {err.message}", re.I):
-                    _notify("💸 На балансе ByPrice не хватает денег! Пополните баланс.")
+                    _notify("💸 На балансе ByPrice не хватает денег! Пополните баланс и повторите заказ: /retry <номер>.")
                 _notify(f"ℹ️ Заказ {invoice_id}: {title} — ByPrice не принял заказ ({err.code} {err.message[:120]}). "
                         f"Беру ключ у PacketUP HUB.")
                 return False
@@ -6695,7 +6781,7 @@ def _g2_buy_part(invoice_id, idx, game, names, player_id, server_id):
 
 def _g2_buy_one(invoice_id, slot, game, name, player_id, server_id):
     """Одна покупка. Повтор после перезапуска не покупает второй раз. -> (успех, ошибка, можно_запасной)"""
-    remark = f"ggsel-{invoice_id}-{slot}"
+    remark = f"ggsel-{_ik(invoice_id)}-{slot}"
     parts = (_get_record(invoice_id) or {}).get("g2_parts") or {}
     idx = slot
     part = parts.get(str(idx)) or {}
@@ -6715,7 +6801,7 @@ def _g2_buy_one(invoice_id, slot, game, name, player_id, server_id):
     if not order_id:
         parts[str(idx)] = {"attempted": True, "ts": part.get("ts") or time.time()}
         _set_status(invoice_id, g2_parts=parts)
-        key = g2bulk.idem_key("ggsel", invoice_id, slot)
+        key = g2bulk.idem_key("ggsel", _ik(invoice_id), slot)
         order, err = None, None
         for attempt in range(3):
             try:
@@ -6723,7 +6809,7 @@ def _g2_buy_one(invoice_id, slot, game, name, player_id, server_id):
                 break
             except g2bulk.G2Error as e:
                 if e.no_money:
-                    _notify("💸 На балансе G2Bulk не хватает денег! Пополните баланс.")
+                    _notify("💸 На балансе G2Bulk не хватает денег! Пополните баланс и повторите заказ: /retry <номер>.")
                     return False, "мало денег на балансе G2Bulk", False
                 err = f"{name}: {_hide(e.message)[:200]}"
                 if not e.network:

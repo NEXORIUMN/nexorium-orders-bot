@@ -204,7 +204,7 @@ def _get_record(invoice_id):
 # ключом, не мешает новой покупке. Если по заказу уже что-то куплено или заказ в работе — не повторяем.
 
 RETRY_GEN_FILE = os.path.join(STATE_DIR, "retry_gen.json")
-_BUSY_ST = ("new", "in_progress", "await_buyer", "await_epic", "await_epic_nick", "epic_activating")
+_BUSY_ST = ("new", "in_progress", "await_buyer", "await_epic", "await_epic_nick", "epic_activating", "await_username")
 
 
 def _retry_gen():
@@ -4938,6 +4938,10 @@ def _epic_watch_loop():
             _epic_watch_once()
         except Exception as e:
             print("Активация через чат: ошибка", _hide(e)[:200])
+        try:
+            _premium_watch_once()
+        except Exception as e:
+            print("Premium: ошибка проверки чата", _hide(e)[:200])
         time.sleep(EPIC_EVERY)
 
 
@@ -8026,8 +8030,21 @@ PREMIUM_RECHECK_HOURS = 2
 
 MSG_PREMIUM_ALREADY = (
     "Здравствуйте! У аккаунта {username} уже активен Telegram Premium, а подарить подписку поверх "
-    "действующей Telegram не позволяет. Напишите, пожалуйста, сюда другой username — продавец ответит в ближайшее время."
+    "действующей Telegram не позволяет. Пришлите, пожалуйста, сюда другой username (вида @username) — "
+    "Premium активируется автоматически."
 )
+MSG_PREMIUM_BAD = (
+    "Здравствуйте! Не нашёл Telegram-аккаунт {username}. Проверьте, пожалуйста, username и пришлите его сюда "
+    "одним сообщением (вида @username) — Premium активируется автоматически.\n"
+    "Username можно посмотреть в Telegram: Настройки → под именем (начинается с @)."
+)
+MSG_PREMIUM_NONE = (
+    "Здравствуйте! В заказе не указан username Telegram. Пришлите, пожалуйста, сюда username получателя "
+    "одним сообщением (вида @username) — Premium активируется автоматически."
+)
+PREMIUM_ASK_MAX = 5           # столько раз просим username; дальше — менеджер
+PREMIUM_ASK_HOURS = 48        # столько ждём username в чате
+PREMIUM_WATCH_EVERY = 6       # сек между проверками чата таких заказов
 
 
 def parse_premium_months(text):
@@ -8091,6 +8108,10 @@ def _deliver_premium(invoice_id, product, info, resume=None):
             return
     else:
         username, months, err = _premium_parse(product, info)
+        if err == "username" and months:
+            _set_status(invoice_id, status="new", amount=months, plan=[months])
+            _premium_ask(invoice_id, months, None, "none")
+            return
         if err:
             _set_status(invoice_id, status="manual", error=f"не разобраны опции: {err}")
             _notify(f"❗ Заказ {invoice_id} ({title}): не понял {err}. Выдайте вручную.\n"
@@ -8099,6 +8120,12 @@ def _deliver_premium(invoice_id, product, info, resume=None):
             return
         _set_status(invoice_id, status="new", player_id=username, amount=months, plan=[months])
 
+    _premium_buy_step(invoice_id, username, months)
+
+
+def _premium_buy_step(invoice_id, username, months):
+    """Покупка подарка Premium на username (после разбора заказа или когда покупатель прислал новый ник)."""
+    title = "Telegram Premium"
     if not fragment_stars.configured():
         _set_status(invoice_id, status="manual", error="Fragment не подключён")
         _notify(f"❗ Заказ {invoice_id}: {title} {months} мес. для {username} — Fragment не подключён, выдайте вручную.")
@@ -8130,16 +8157,10 @@ def _deliver_premium(invoice_id, product, info, resume=None):
         _premium_done(invoice_id, username, months, "по истории Fragment" if r.get("via_history") else "")
         return
     if st == "bad_username":
-        _set_status(invoice_id, status="manual", error="неверный username")
-        _send_error_chat(invoice_id, MSG_BAD_USERNAME.format(username=username))
-        _notify(f"⚠️ Заказ {invoice_id}: {title} {months} мес. — Fragment не нашёл {username}. "
-                f"Ничего не куплено, выдайте вручную.")
+        _premium_ask(invoice_id, months, username, "bad")
         return
     if st == "already":
-        _set_status(invoice_id, status="manual", error="Premium уже активен")
-        _send_chat(invoice_id, MSG_PREMIUM_ALREADY.format(username=username))
-        _notify(f"⚠️ Заказ {invoice_id}: {title} {months} мес. — у {username} уже активен Premium, "
-                f"подарить нельзя. Покупателю написал, что нужен другой username. Ничего не куплено.")
+        _premium_ask(invoice_id, months, username, "already")
         return
     if st in ("unconfirmed", "unknown"):
         _set_status(invoice_id, status="manual", fragment_stage="unconfirmed", frag_msg=str(r.get("msg_hash")),
@@ -8153,6 +8174,80 @@ def _deliver_premium(invoice_id, product, info, resume=None):
     _set_status(invoice_id, status="manual", error=r.get("error") or "Fragment не купил")
     _notify(f"❗ Заказ {invoice_id}: {title} {months} мес. для {username} — не купил: {r.get('error')}. "
             f"Денег не тратил, выдайте вручную." + fragment_stars.balance_line())
+
+
+def _premium_ask(invoice_id, months, username, why):
+    """Ник не найден / уже есть Premium / ника нет — просим покупателя прислать username в чат (денег не тратили)."""
+    rec = _get_record(invoice_id) or {}
+    tries = int(rec.get("pu_tries") or 0) + 1
+    bad = list(dict.fromkeys(list(rec.get("pu_bad") or []) + ([username.lower()] if username else [])))
+    what = {"bad": f"Fragment не нашёл {username}", "already": f"у {username} уже активен Premium",
+            "none": "в заказе нет username"}[why]
+    if tries > PREMIUM_ASK_MAX:
+        _set_status(invoice_id, status="manual", error=f"{what}; username просили {PREMIUM_ASK_MAX} раз")
+        _send_chat(invoice_id, MSG_MANUAL)
+        _notify(f"❗ Заказ {invoice_id}: Telegram Premium {months} мес. — {what}, покупатель уже "
+                f"{PREMIUM_ASK_MAX} раз присылал неподходящий username. Ничего не куплено, выдайте вручную.")
+        return
+    _set_status(invoice_id, status="await_username", amount=months, player_id=username, pu_tries=tries, pu_bad=bad,
+                pu_why=why, pu_since=rec.get("pu_since") or time.time(), pu_seen=_chat_max_id(invoice_id),
+                error=what)
+    text = {"bad": MSG_PREMIUM_BAD, "already": MSG_PREMIUM_ALREADY, "none": MSG_PREMIUM_NONE}[why]
+    _send_chat(invoice_id, text.format(username=username or ""))
+    _notify(f"⚠️ Заказ {invoice_id}: Telegram Premium {months} мес. — {what}. Ничего не куплено. Попросил покупателя "
+            f"прислать username в чат — проверю и активирую сам" + (f" (попытка {tries})" if tries > 1 else "") + ".")
+
+
+def _chat_username(text):
+    """Username из сообщения покупателя: @name, t.me/name или сообщение из одного слова-ника."""
+    t = str(text or "").strip()
+    m = re.search(r"(?:t\.me/|telegram\.me/)([A-Za-z][A-Za-z0-9_]{4,31})\b", t, re.I) or \
+        re.search(r"(?<![\w@])@([A-Za-z][A-Za-z0-9_]{4,31})\b", t)
+    if m:
+        return "@" + m.group(1)
+    m = re.fullmatch(r"[«\"']?([A-Za-z][A-Za-z0-9_]{4,31})[»\"'.!]?", t)
+    return "@" + m.group(1) if m else None
+
+
+def _premium_watch_once():
+    """Заказы Premium, которые ждут username в чате: новый ник — проверяем и покупаем."""
+    with _lock:
+        state = _load_state()
+    for inv, rec in state.items():
+        if rec.get("status") != "await_username" or "#" in str(inv):
+            continue
+        product = _config.get("ggsel_products", {}).get(rec.get("config_key") or rec.get("product_id", "")) or {}
+        if product.get("kind") != "tg_premium":
+            continue
+        if time.time() - float(rec.get("pu_checked") or 0) < PREMIUM_WATCH_EVERY:
+            continue
+        _set_status(inv, pu_checked=time.time())
+        months = int(rec.get("amount") or 0)
+        if time.time() - float(rec.get("pu_since") or time.time()) > PREMIUM_ASK_HOURS * 3600:
+            _set_status(inv, status="manual", error=f"username не прислали за {PREMIUM_ASK_HOURS} ч")
+            _notify(f"❗ Заказ {inv}: Telegram Premium {months} мес. — покупатель за {PREMIUM_ASK_HOURS} ч "
+                    f"не прислал username. Ничего не куплено, выдайте вручную.")
+            continue
+        fn = _hooks.get("read_chat")
+        msgs = fn(inv) if fn else None
+        if not msgs:
+            continue
+        seen = int(rec.get("pu_seen") or 0)
+        new = sorted((m for m in msgs if _is_buyer(m) and str(m.get("id") or "").isdigit() and int(m["id"]) > seen),
+                     key=lambda m: int(m["id"]))
+        if not new:
+            continue
+        _set_status(inv, pu_seen=int(new[-1]["id"]))
+        name = next((u for u in (_chat_username(m.get("message")) for m in reversed(new)) if u), None)
+        if not name:
+            continue
+        if name.lower() in (rec.get("pu_bad") or []):
+            _send_chat(inv, f"{name} уже проверял — Telegram его не нашёл или на нём уже есть Premium. "
+                            f"Пришлите, пожалуйста, другой username (вида @username).")
+            continue
+        _set_status(inv, status="new", player_id=name)
+        _notify(f"🔁 Заказ {inv}: покупатель прислал username {name} — активирую Telegram Premium {months} мес.")
+        threading.Thread(target=_premium_buy_step, args=(inv, name, months), daemon=True).start()
 
 
 def _premium_done(invoice_id, username, months, note=""):

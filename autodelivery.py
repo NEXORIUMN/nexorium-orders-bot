@@ -8250,6 +8250,52 @@ def _premium_watch_once():
         threading.Thread(target=_premium_buy_step, args=(inv, name, months), daemon=True).start()
 
 
+def premium_for_order(invoice_id, username, months=None):
+    """/premium <заказ> @ник [3|6|12] — подарить Premium по заказу на присланный покупателем ник.
+    Только если по заказу ещё ничего не оплачено. -> текст ответа."""
+    invoice_id = str(invoice_id)
+    if _config is None:
+        load_config()
+    username = _chat_username(username) or parse_username(username)
+    if not username:
+        return "Напишите username: /premium 12345678 @username"
+    rec = _get_record(invoice_id) or {}
+    key = rec.get("config_key") or rec.get("product_id")
+    info = None
+    if not key or not rec.get("amount"):
+        try:
+            import pending
+            get = pending._h.get("get_order_info")
+            info = get(invoice_id) if get else None
+        except Exception:
+            info = None
+        if info:
+            key = key or str(info.get("item_id") or info.get("id_goods") or "")
+    product = _config.get("ggsel_products", {}).get(str(key or "")) or {}
+    if product.get("kind") != "tg_premium":
+        return f"Заказ {invoice_id}: это не карточка Telegram Premium на автовыдаче (товар {key or '?'})."
+    status, stage = rec.get("status"), rec.get("fragment_stage")
+    if status == "done":
+        return f"Заказ {invoice_id} уже выдан ({rec.get('player_id')}) — повторно не покупаю."
+    if stage in ("paying", "unconfirmed", "sent", "unknown") or rec.get("costs"):
+        return (f"Заказ {invoice_id}: оплата через Fragment уже могла уйти ({stage or 'есть закупка'}) — повторно не покупаю. "
+                f"Проверьте историю Fragment: {fragment_stars.wallet_link()}")
+    if status in ("new", "in_progress"):
+        return f"Заказ {invoice_id} сейчас в работе ({status}) — подождите результат."
+    order_months = int(rec.get("amount") or 0) or (_premium_parse(product, info)[1] if info else None)
+    if months and order_months and int(months) != int(order_months):
+        return (f"Заказ {invoice_id}: в заказе {order_months} мес., а в команде {months} — проверьте. "
+                f"Если всё верно, напишите без срока: /premium {invoice_id} {username}")
+    months = int(months or order_months or 0)
+    if months not in (3, 6, 12):
+        return f"Заказ {invoice_id}: не понял срок подписки — добавьте его: /premium {invoice_id} {username} 6"
+    _set_status(invoice_id, status="new", player_id=username, amount=months, plan=[months],
+                config_key=str(key), product_id=str(key), error=None)
+    _notify(f"🔁 Заказ {invoice_id}: Telegram Premium {months} мес. → {username} (по команде /premium) — покупаю.")
+    threading.Thread(target=_premium_buy_step, args=(invoice_id, username, months), daemon=True).start()
+    return f"▶️ Заказ {invoice_id}: Premium {months} мес. → {username} — покупаю через Fragment, результат придёт сообщением."
+
+
 def _premium_done(invoice_id, username, months, note=""):
     _set_status(invoice_id, status="done", fragment_stage="done", done=[f"Premium {months} мес."])
     _send_chat(invoice_id, MSG_DONE)

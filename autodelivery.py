@@ -4746,6 +4746,191 @@ def _fn_stock_from_order(invoice_id, rec, product, force=False):
     return "ok", _fn_stock_put(invoice_id, f"покупатель отказался от товара ({who})", notify=False)
 
 
+# ---------------------------------------------------------------- /addkey: ключ в запас по номеру заказа или сам ключ
+#
+# /addkey 74031465 — ключи заказа GGSel (как /tostock); /addkey <заказ ByPrice> — ключи этого заказа ByPrice
+# (если он не привязан к заказу GGSel — например, ключ купили вручную в кабинете); /addkey VB800-… FNCREW-… — сами
+# ключи. Тип ключа (отряд / сколько В-баксов) — по виду ключа или по товару ByPrice. Перед добавлением ключ
+# проверяем на сайте активации: уже активированный в запас не попадает. «!» — ключ уже отправлялся покупателю,
+# но деньги вернули и ключ не активирован.
+
+def _addkey_state():
+    with _lock:
+        return {k: v for k, v in _load_state().items() if "#" not in k}
+
+
+def _addkey_by_id(token, state):
+    """Номер заказа GGSel или заказа ByPrice -> номер заказа GGSel в журнале или None."""
+    t = str(token).strip()
+    if t in state:
+        return t
+    tl = t.lower()
+    for inv, rec in state.items():
+        if tl in {str(rec.get(k) or "").strip().lower() for k in ("bpa_order", "pup_order_no", "epic_order_no")}:
+            return inv
+    return None
+
+
+def _addkey_owner(code, state):
+    """Заказ, в котором куплен этот ключ: (номер, запись) или (None, None)."""
+    for inv, rec in state.items():
+        codes = list(rec.get("epic_keys") or []) + list(rec.get("pup_codes") or []) + [
+            g.get("code") for g in rec.get("got") or [] if isinstance(g, dict)]
+        if code in codes:
+            return inv, rec
+    return None, None
+
+
+def _addkey_put(code, kind, src, ep_order="", usd=None, owner=None):
+    """Ключ в запас (или снова свободен, если его держал заказ-владелец). -> (True/False, текст)."""
+    with _lock:
+        data = _stock_load()
+        same = next((e for e in data["items"] if e.get("code") == code), None)
+        if same:
+            if same.get("used_by") and owner and same.get("used_by") == str(owner):
+                same["used_by"] = same["used_at"] = None
+                _stock_save(data)
+                return True, "снова свободен в запасе"
+            if same.get("used_by"):
+                return False, f"уже выдан из запаса в заказ {same['used_by']}"
+            return False, "уже есть в запасе"
+        data["items"].append({"key": kind[0], "value": int(kind[1]), "code": code, "src": str(src or ""),
+                              "ep_order": str(ep_order or ""), "added": time.time(), "usd": usd})
+        _stock_save(data)
+    return True, "положил в запас"
+
+
+def _addkey_one(code, force, state, kind=None, src="вручную", ep_order="", usd=None):
+    """Один ключ в запас. -> строка итога для группы."""
+    code = str(code or "").strip().strip(".,;:!").strip()
+    if re.match(r"(?:VB\d|FNCREW|CREW)", code, re.I):
+        code = code.upper()                    # ключи Fortnite — заглавными, как их выдаёт поставщик
+    m = _mask(code)
+    inv, rec = _addkey_owner(code, state)
+    product = _epic_product(rec) if rec else None
+    kind = kind or _fn_key_type(code, product, rec)
+    if not kind:
+        if inv:
+            return f"❌ {m}: это код из заказа {inv} — положить его коды в запас: /addkey {inv}"
+        return (f"❌ {m}: не понял, что за ключ (жду VB800-… или FNCREW-…). "
+                f"Коды PSN/App Store: /stockadd группа номинал код")
+    if rec is not None:
+        st = rec.get("status")
+        if st == "epic_activating" or rec.get("epic_done"):
+            return f"❌ {m}: ключ из заказа {inv} уже ушёл на активацию на аккаунт покупателя — в запас не кладу."
+        if st in _BUSY_ST:
+            return f"❌ {m}: заказ {inv} ещё в работе ({st}). Забрать его ключи в запас: /addkey {inv}"
+        if (rec.get("pup_codes_sent") or st == "done") and not force:
+            return (f"❌ {m}: ключ из заказа {inv} уже отправлен покупателю — он мог его активировать. "
+                    f"Если деньги вернули и ключ точно не активирован: /addkey {code} !")
+        if usd is None:
+            codes = list(rec.get("epic_keys") or rec.get("pup_codes") or [])
+            usd = (rec.get("fnk_unit_usd") or {}).get(code, _fn_unit_cost(rec, len(codes)))
+        src = inv
+        ep_order = ep_order or str(rec.get("epic_order_no") or rec.get("pup_order_no") or "")
+    try:
+        chk = _bpa_key_results(rec or {}, [code])[0]
+    except Exception as e:
+        chk = {"ok": False, "error": _hide(e)[:100]}
+    if chk.get("ok") and chk.get("done"):
+        return f"❌ {m}: ключ уже активирован — в запас не кладу."
+    ok, what = _addkey_put(code, kind, src, ep_order, usd, owner=inv)
+    name = f"{kind[1]} V-Bucks" if kind[0] == FN_STOCK_VB else "отряд"
+    if not ok:
+        return f"❌ {name} {m}: {what}."
+    if inv and rec is not None:
+        codes = list(rec.get("epic_keys") or rec.get("pup_codes") or [])
+        done = list(dict.fromkeys(list(rec.get("stocked_codes") or []) + [code]))
+        upd = {"stocked_codes": done}
+        if codes and set(codes) <= set(done):
+            upd.update(status="stocked", error=None, stocked_at=time.time(), stock_why="ключи в запас командой /addkey")
+            _epic_sessions.pop(inv, None)
+        _set_status(inv, **upd)
+    note = "" if chk.get("ok") else " (на сайте активации не проверил — сайт не ответил)"
+    return f"✅ {name} {m}: {what}{_src_text(src)}{note}."
+
+
+def _addkey_byprice(token, force, state):
+    """Заказ ByPrice, которого нет в журнале (ключ купили вручную), -> ключи в запас. None — такого заказа нет."""
+    import byprice
+    if not byprice.configured():
+        return None
+    try:
+        data = byprice.get_order(token) or {}
+    except Exception:
+        data = {}
+    dels = data.get("deliveries") if isinstance(data, dict) else None
+    if not dels:
+        try:
+            dels = byprice.deliveries(token)
+        except Exception:
+            dels = None
+    if not data and not dels:
+        return None
+    try:
+        items = {str(it.get("product_key")): it for it in byprice.products()}
+    except Exception:
+        items = {}
+    out = []
+    for d in dels or []:
+        code = str(d.get("code") or "").strip()
+        if not code:
+            continue
+        if str(d.get("status") or "").upper() in BPA_REDEEMED:
+            out.append(f"❌ {_mask(code)}: по ByPrice ключ уже активирован.")
+            continue
+        pk = str(d.get("product_key") or (d.get("item") or {}).get("product_key") or "")
+        it = items.get(pk) or {}
+        name = f"{it.get('display_name') or ''} {pk}"
+        kind = _fn_key_type(code)
+        if not kind and re.search(r"crew|отряд", name, re.I):
+            kind = (FN_STOCK_CREW, 1)
+        if not kind:
+            amount = _vb_amount(str(it.get("display_name") or "")) or _vb_amount(pk.replace("_", " "))
+            kind = (FN_STOCK_VB, amount) if amount else None
+        try:
+            usd = byprice.price(it) if it else None
+        except Exception:
+            usd = None
+        out.append(_addkey_one(code, force, state, kind=kind, src=f"ByPrice {token}", ep_order=token, usd=usd))
+    if not out:
+        return f"Заказ ByPrice {token}: ключей в нём нет (статус {data.get('status') or '?'})."
+    return f"📦 Заказ ByPrice {token}:\n" + "\n".join(out)
+
+
+def add_key(args):
+    """/addkey <номер заказа GGSel | заказ ByPrice | ключ> […] [!] -> текст для группы."""
+    if _config is None:
+        load_config()
+    force = "!" in str(args) or "force" in str(args).lower()
+    tokens = [t for t in re.findall(r"[A-Za-z0-9][A-Za-z0-9_-]{3,}", str(args or "")) if t.lower() != "force"][:15]
+    if not tokens:
+        return ("Напишите номер заказа или сам ключ:\n/addkey 74031465 — ключи заказа GGSel в запас\n"
+                "/addkey VB800-XXXX-XXXX-XXXX — ключ в запас (можно несколько через пробел)\n"
+                "В конце «!» — если ключ уже отправлялся покупателю, но деньги вернули и ключ не активирован.")
+    state = _addkey_state()
+    out, keys = [], []
+    for t in tokens:
+        inv = _addkey_by_id(t, state)
+        if inv:
+            lead = "" if inv == t else f"Заказ ByPrice {t} — это заказ GGSel {inv}.\n"
+            out.append(lead + stock_from_order(inv, force)[1])
+        elif _fn_key_type(t) or _addkey_owner(t, state)[0]:
+            keys.append(t)
+        else:
+            res = _addkey_byprice(t, force, state)
+            if res:
+                out.append(res)
+            elif not t.isdigit() and _looks_like_code(t):
+                keys.append(t)
+            else:
+                out.append(f"Заказа {t} нет ни в журнале автовыдачи, ни в ByPrice. Если это ключ — "
+                           f"пришлите его целиком (VB800-… / FNCREW-…).")
+    if keys:
+        out.append("📦 Ключи:\n" + "\n".join(_addkey_one(k, force, state) for k in keys))
+    return "\n\n".join(out)
+
+
 def _fn_stock_take(invoice_id, group, value, n):
     """Взять из запаса n ключей группы/номинала (уже взятые этим заказом — снова они). -> список записей."""
     with _lock:

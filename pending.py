@@ -67,6 +67,7 @@ COMMANDS_STOCK = ("stock", "запас")
 COMMANDS_STOCKADD = ("stockadd", "взапас")
 COMMANDS_STOCKDEL = ("stockdel",)
 COMMANDS_TOSTOCK = ("tostock",)
+COMMANDS_ADDKEY = ("addkey", "ключ", "key")
 COMMANDS_PROMO = ("promo", "промо")
 COMMANDS_CREW = ("crew", "крю", "отряд")
 COMMANDS_CREWTEST = ("crewtest", "крютест")
@@ -906,6 +907,7 @@ HELP = (
     "/epinorder 145018 — заказ EpinBy: статус и что бот видит в поле с кодом\n"
     "/stock — запас кодов: купленные, но не отправленные (новые заказы берут код отсюда)\n"
     "/tostock 12345678 — переложить в запас коды заказа, которые покупателю не ушли\n"
+    "/addkey 12345678 или /addkey VB800-XXXX-XXXX — ключ Fortnite в запас: по номеру заказа (GGSel или ByPrice) или сам ключ; «!» в конце — ключ отправлялся покупателю, но деньги вернули\n"
     "/stockadd psn 2000 XXXX-XXXX-XXXX — добавить код в запас вручную (группа psn или appstore, номинал, код)\n"
     "/stockdel ABCD — убрать код из запаса (код или последние 4 символа)\n"
     "/promo — промокоды за отзывы 5⭐: как работают и последние выданные\n"
@@ -983,6 +985,8 @@ def _stock_command(cmd, args):
         return autodelivery.stock_summary()
     if cmd in COMMANDS_STOCKDEL:
         return autodelivery.stock_del(args.strip().split()[0] if args.strip() else "")
+    if cmd in COMMANDS_ADDKEY:
+        return autodelivery.add_key(args)
     if cmd in COMMANDS_TOSTOCK:
         invs = re.findall(r"\d{5,}", args)[:5]
         if not invs:
@@ -1080,7 +1084,7 @@ def _handle_message(msg):
              or cmd in COMMANDS_STARS or cmd in COMMANDS_EPIN or cmd in COMMANDS_PRODUCT
              or cmd in COMMANDS_CODE or cmd in COMMANDS_CHAT or cmd in COMMANDS_PUP or cmd in COMMANDS_FNCHECK
              or cmd in COMMANDS_EPORDER or cmd in COMMANDS_STOCK or cmd in COMMANDS_STOCKADD
-             or cmd in COMMANDS_STOCKDEL or cmd in COMMANDS_TOSTOCK or cmd in COMMANDS_PROMO or cmd in COMMANDS_CREW
+             or cmd in COMMANDS_STOCKDEL or cmd in COMMANDS_TOSTOCK or cmd in COMMANDS_ADDKEY or cmd in COMMANDS_PROMO or cmd in COMMANDS_CREW
              or cmd in COMMANDS_G2 or cmd in COMMANDS_G2GAME or cmd in COMMANDS_BPA
              or cmd in COMMANDS_STATS or cmd in COMMANDS_CREWTEST or cmd in COMMANDS_AUTO or cmd in COMMANDS_RETRY or cmd in COMMANDS_PREMIUM or cmd in COMMANDS_CREWLOGIN or cmd in COMMANDS_STUCK or cmd in COMMANDS_STARSCHECK or cmd in COMMANDS_OR
              or cmd in ("start", "help"))
@@ -1152,7 +1156,8 @@ def _handle_message(msg):
             _send(chat_id, html.escape(text)[:4000], reply_to=msg.get("message_id"))
         threading.Thread(target=work_promo, daemon=True).start()
         return
-    if cmd in COMMANDS_STOCK or cmd in COMMANDS_STOCKADD or cmd in COMMANDS_STOCKDEL or cmd in COMMANDS_TOSTOCK:
+    if (cmd in COMMANDS_STOCK or cmd in COMMANDS_STOCKADD or cmd in COMMANDS_STOCKDEL or cmd in COMMANDS_TOSTOCK
+            or cmd in COMMANDS_ADDKEY):
         def work_stock():
             import autodelivery
             try:
@@ -1490,6 +1495,7 @@ def _poll_loop():
                 {"command": "product", "description": "Карточка GGSel: опции и проверка автовыдачи"},
                 {"command": "code", "description": "Выдать код, не дожидаясь «Готов» покупателя"},
                 {"command": "stock", "description": "Запас купленных, но не отправленных кодов"},
+                {"command": "addkey", "description": "Ключ Fortnite в запас: номер заказа или сам ключ"},
                 {"command": "promo", "description": "Промокоды за отзывы 5⭐"}]
         tg("setMyCommands", commands=cmds)
     except Exception as e:

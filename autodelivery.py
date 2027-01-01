@@ -204,7 +204,8 @@ def _get_record(invoice_id):
 # ключом, не мешает новой покупке. Если по заказу уже что-то куплено или заказ в работе — не повторяем.
 
 RETRY_GEN_FILE = os.path.join(STATE_DIR, "retry_gen.json")
-_BUSY_ST = ("new", "in_progress", "await_buyer", "await_epic", "await_epic_nick", "epic_activating", "await_username")
+_BUSY_ST = ("new", "in_progress", "await_buyer", "await_epic", "await_epic_nick", "epic_activating", "await_username",
+            "await_epic_relogin")
 
 
 def _retry_gen():
@@ -602,6 +603,10 @@ def _stock_import_safe():
         _stock_import_once()
     except Exception as e:
         print("Запас кодов: перенос не удался", _hide(e)[:200])
+    try:
+        _relogin_import_once()
+    except Exception as e:
+        print("Повторный вход Epic: разовый запуск не удался", _hide(e)[:200])
 
 
 def is_on():
@@ -3860,6 +3865,33 @@ def stock_from_order(invoice_id, force=False):
     return "ok", text
 
 
+def _relogin_import_once():
+    """Разово: заказы из products.json → crew_relogin (сайт ждал повторный вход в Epic) — просим покупателя войти
+    заново и продолжаем тот же заказ активации. Повторно не запускается (список сделанных — в epic_relogin_done.json)."""
+    todo = [str(x) for x in (_config or {}).get("crew_relogin") or [] if str(x).isdigit()]
+    path = os.path.join(STATE_DIR, "epic_relogin_done.json")
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            done = set(json.load(f))
+    except Exception:
+        done = set()
+    for inv in todo:
+        if inv in done:
+            continue
+        try:
+            text = crew_relogin(inv)
+        except Exception as e:
+            text = f"Заказ {inv}: повторный вход не запущен — {_hide(e)[:150]}"
+        done.add(inv)
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(sorted(done), f)
+        except Exception:
+            pass
+        if not text.startswith("🔐"):
+            _notify(f"🔐 {text}")
+
+
 def _stock_import_once():
     """Разовый перенос в запас кодов из заказов, перечисленных в products.json → stock_import."""
     todo = [str(x) for x in (_config or {}).get("stock_import") or [] if str(x).isdigit()]
@@ -4561,6 +4593,7 @@ EPIC_MAX_CODES = 5            # столько раз код «устарел/н
 EPIC_STATUS_MIN = 20          # столько ждём начисления после подтверждения
 EPIC_STOCK_EVERY = 180        # сек между проверками наличия активаций на сайте, пока его нет
 EPIC_STOCK_WAIT_H = 8         # столько ждём, пока у сайта появятся активации; дальше — менеджер
+EPIC_RELOGIN_HOURS = 24       # столько ждём повторный вход покупателя (needs_login)
 EPIC_LINK = ("https://www.epicgames.com/id/login/switch-account?redirect_uri=https%3A%2F%2Fwww.epicgames.com"
              "%2Fid%2Fapi%2Fredirect%3Fflow%3Dlogin%26responseType%3Dcode%26clientId%3Daf43dc71dd91452396fcdffbd7a8e8a9")
 _EPIC_YES = re.compile(r"^\s*(?:да|дa|ага|верно|правильно|подтверждаю|yes|y|ok|ок|окей|\+|го|давай|он|мой)\b", re.I)
@@ -4600,6 +4633,9 @@ MSG_EPIC_STOCK_FIRST = ("✅ Спасибо за покупку! Заказ «{t
                         "Активация этого номинала сейчас временно недоступна: у платёжной системы закончился лимит "
                         "(обычно это от нескольких минут до пары часов). Как только станет доступно, я напишу здесь "
                         "и пришлю инструкцию — пока ничего делать не нужно 🙏")
+MSG_EPIC_RELOGIN = ("Epic попросил подтвердить вход ещё раз, чтобы завершить активацию «{title}». "
+                    "Откройте, пожалуйста, ссылку, войдите в тот же аккаунт Epic и сразу пришлите сюда текст со страницы "
+                    "(код действует около минуты). Повторной оплаты не будет — продолжим тот же заказ.\n{link}")
 MSG_EPIC_MANUAL = ("Активация задерживается — менеджер уже проверяет заказ и напишет вам здесь "
                    "(часы работы 9:00–23:00 МСК). Спор открывать не нужно 🙏")
 
@@ -4838,9 +4874,13 @@ def _epic_manual(invoice_id, why, tell_buyer=True):
     _set_status(invoice_id, status="manual", error=f"активация через чат: {why}")
     if tell_buyer:
         _send_chat(invoice_id, MSG_EPIC_MANUAL)
-    _notify(f"❗ Заказ {invoice_id}: активация Crew через чат — {why}. Ключ: "
-            f"{', '.join(_mask(c) for c in rec.get('epic_keys') or [])} ({rec.get('epic_supplier')}). "
-            f"Проверьте статус ключа (/crew {invoice_id}) и решите вручную.")
+    pid = rec.get("epic_public_id")
+    page = f"{rec.get('epic_base') or 'https://bypriceactivate.pro'}/fortnite/{pid}" if pid else None
+    _notify(f"❗ Заказ {invoice_id}: активация через чат — {why}. Ключ: "
+            f"{', '.join(_mask(c) for c in rec.get('epic_keys') or [])} ({rec.get('epic_supplier')}).\n"
+            + (f"Заказ на сайте активации: {page} (открывается по ключу, новой покупки не будет). " if page else "")
+            + (f"Повторный вход покупателя: /crewlogin {invoice_id}. " if pid else "")
+            + "Новый ключ через /crew НЕ покупайте — ключи по заказу уже есть.")
 
 
 def _epic_new_msgs(invoice_id, rec):
@@ -4932,6 +4972,41 @@ def _epic_finish(invoice_id, rec, product, nick=None):
                 f"активирован через чат на аккаунт {nick}")
 
 
+def _epic_relogin_ask(invoice_id, rec, product, first=False):
+    """Сайт ждёт повторный вход в Epic (needs_login): просим у покупателя свежий код, заказ тот же."""
+    tries = int(rec.get("epic_relogin_tries") or 0) + (1 if first else 0)
+    _epic_sessions.pop(invoice_id, None)
+    _set_status(invoice_id, status="await_epic_relogin", epic_relogin_since=rec.get("epic_relogin_since") or time.time(),
+                epic_relogin_tries=tries, epic_seen=_chat_max_id(invoice_id))
+    _send_chat(invoice_id, MSG_EPIC_RELOGIN.format(title=_epic_title(rec, product), link=_epic_link(product)))
+    if first:
+        _notify(f"🔐 Заказ {invoice_id}: сайт активации просит повторный вход в Epic (needs_login) — попросил покупателя "
+                f"прислать новый код, продолжу тот же заказ сам (новой покупки не будет).")
+
+
+def crew_relogin(invoice_id):
+    """/crewlogin <заказ>: попросить покупателя повторно войти в Epic и продолжить активацию (после needs_login)."""
+    inv = str(invoice_id)
+    rec = _get_record(inv) or {}
+    if not rec.get("epic_public_id") or not rec.get("epic_keys"):
+        return f"Заказ {inv}: активации через чат по нему не было — продолжать нечего."
+    if rec.get("epic_done") or rec.get("status") == "done":
+        return f"Заказ {inv} уже активирован."
+    if rec.get("status") in ("await_epic_relogin", "epic_activating"):
+        return f"Заказ {inv} уже ждёт покупателя / активируется ({rec.get('status')})."
+    import bypriceactivate
+    st = bypriceactivate.order_status(rec.get("epic_public_id"), rec.get("epic_base"))
+    if st.get("ok") and st["state"] == "done":
+        _epic_finish(inv, rec, _epic_product(rec), st.get("nick"))
+        return f"✅ Заказ {inv}: на сайте активация уже завершена — отметил выданным."
+    if st.get("ok") and st["state"] == "work":
+        _set_status(inv, status="epic_activating", epic_confirm_at=time.time(), epic_checked=0)
+        return f"⏳ Заказ {inv}: активация на сайте идёт — слежу за ней, повторный вход не нужен."
+    _set_status(inv, epic_relogin_since=time.time(), epic_relogin_tries=0)
+    _epic_relogin_ask(inv, _get_record(inv) or rec, _epic_product(rec), first=True)
+    return f"🔐 Заказ {inv}: попросил покупателя заново войти в Epic — как пришлёт код, продолжу тот же заказ сам."
+
+
 def _epic_watch_loop():
     while True:
         try:
@@ -4951,11 +5026,37 @@ def _epic_watch_once():
         state = _load_state()
     for inv, rec in state.items():
         status = rec.get("status")
-        if status not in ("await_epic", "await_epic_nick", "epic_activating"):
+        if status not in ("await_epic", "await_epic_nick", "epic_activating", "await_epic_relogin"):
             continue
         product = _epic_product(rec)
         title = _epic_title(rec, product)
         link = _epic_link(product)
+        if status == "await_epic_relogin":
+            if time.time() - float(rec.get("epic_relogin_since") or time.time()) > EPIC_RELOGIN_HOURS * 3600:
+                _epic_manual(inv, f"покупатель {EPIC_RELOGIN_HOURS} ч не прислал код для повторного входа "
+                                  f"(активация {rec.get('epic_public_id')})", tell_buyer=False)
+                continue
+            new = _epic_new_msgs(inv, rec)
+            code = next((c for c in (bypriceactivate.extract_epic_code(str(m.get("message") or ""))
+                                     for m in reversed(new or [])) if c), None)
+            if not code:
+                if new and any(bypriceactivate.epic_not_signed_in(str(m.get("message") or "")) for m in new):
+                    _send_chat(inv, MSG_EPIC_SIGNIN.format(link=link))
+                continue
+            res = bypriceactivate.reauth(rec.get("epic_public_id"), list(rec.get("epic_keys") or []), code,
+                                         rec.get("epic_base"))
+            if res.get("ok"):
+                _set_status(inv, status="epic_activating", epic_confirm_at=time.time(), epic_checked=0,
+                            epic_status_fails=0)
+                _send_chat(inv, MSG_EPIC_WORKING)
+                _notify(f"🔐 Заказ {inv}: покупатель вошёл повторно — активация продолжается.")
+            elif res.get("epic") and int(rec.get("epic_relogin_tries") or 0) < EPIC_MAX_CODES:
+                _set_status(inv, epic_relogin_tries=int(rec.get("epic_relogin_tries") or 0) + 1)
+                _send_chat(inv, MSG_EPIC_EXPIRED.format(link=link))
+            else:
+                _epic_manual(inv, f"повторный вход не принят: {str(res.get('error'))[:200]} "
+                                  f"(активация {rec.get('epic_public_id')})")
+            continue
         if status == "epic_activating":
             if time.time() - float(rec.get("epic_checked") or 0) < 8:
                 continue
@@ -4965,7 +5066,9 @@ def _epic_watch_once():
                                                                                 rec.get("epic_base"))
             if st.get("ok") and st["state"] == "done":
                 _epic_finish(inv, rec, product, st.get("nick"))
-            elif st.get("ok") and st["state"] in ("failed", "partial", "login"):
+            elif st.get("ok") and st["state"] == "login":
+                _epic_relogin_ask(inv, rec, product, first=True)
+            elif st.get("ok") and st["state"] in ("failed", "partial"):
                 _epic_manual(inv, f"сайт активации: {st['state']} ({st.get('raw', '')[:200]})")
             elif time.time() - float(rec.get("epic_confirm_at") or 0) > EPIC_STATUS_MIN * 60:
                 # статус так и не стал «готово» — последняя проверка по ключу на странице «Проверка кода»
@@ -5803,6 +5906,11 @@ def crew_manual(invoice_id, info, qty=None, force=False):
     inv = str(invoice_id)
     if _config is None:
         load_config()
+    rec = _get_record(inv) or {}
+    if (rec.get("epic_keys") or rec.get("epic_public_id")) and not force:
+        return (f"Заказ {inv}: ключи по нему уже куплены ({', '.join(_mask(c) for c in rec.get('epic_keys') or [])}) "
+                f"и шли на активацию через чат (статус {rec.get('status')}). Новый ключ не покупаю. "
+                f"Повторный вход покупателя: /crewlogin {inv}. Если точно нужен ещё ключ: /crew {inv} !")
     product = (_config or {}).get("ggsel_products", {}).get(CREW_CARD)
     if not product or product.get("kind") != "packetup_code":
         return f"Нет настроек набора Fortnite Crew (карточка {CREW_CARD} в products.json)."

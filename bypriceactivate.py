@@ -483,3 +483,62 @@ def stock_issue(error):
     e = str(error or "").lower()
     return bool(re.search(r"(нет свободного|no free|out of|not enough|недостаточно).{0,40}(сток|stock)|"
                           r"временно нет|temporar|сток[а-я]* нет|stock.{0,20}(unavailable|empty)", e))
+
+
+def _epic_field(fields):
+    return next((f for f in fields if f.get("name") and f["type"] not in ("hidden", "submit", "checkbox", "radio")
+                 and f["tag"] in ("textarea", "input") and re.search(r"epic|auth|ответ|response|redirect", _desc(f))),
+                None)
+
+
+def _codes_field(fields):
+    return next((f for f in fields if f.get("name") and f["tag"] in ("textarea", "input")
+                 and f["type"] not in ("hidden", "submit", "checkbox", "radio")
+                 and re.search(r"vb\d|fncrew|activation code|code|код", _desc(f))
+                 and not re.search(r"epic|auth|ответ|response", _desc(f))), None)
+
+
+def reauth(public_id, keys, epic_code, base=None):
+    """
+    Заказ активации в статусе needs_login («New sign-in needed»): открыть его по ключу (страница «Open my order»,
+    новая покупка не делается) и отправить свежий код Epic того же аккаунта. -> {"ok": True} | {"ok": False, "error", "epic"}
+    """
+    act = Activation(base)
+    path = f"/fortnite/{public_id}"
+    try:
+        r = act._get(path)
+    except Exception as e:
+        return {"ok": False, "error": f"сайт не ответил: {str(e)[:120]}", "epic": False}
+    page, url = r.text or "", str(getattr(r, "url", "") or "")
+    for _ in range(3):
+        forms, loose = _forms(page)
+        for form in forms + [{"action": "", "fields": loose}]:
+            fields = form["fields"]
+            epic, codes = _epic_field(fields), _codes_field(fields)
+            if not (epic or codes):
+                continue
+            data = {f["name"]: f["value"] for f in fields if f.get("name") and f["type"] == "hidden"}
+            data.update({f["name"]: f["value"] for f in fields if f["tag"] == "button" and f.get("name") and f.get("value")})
+            if codes:
+                data[codes["name"]] = "\n".join(keys)
+            if epic:
+                data[epic["name"]] = epic_code
+            action = form.get("action") or urlparse(url).path or path
+            try:
+                r = act._post(action, data, url or act.base + path)
+            except Exception as e:
+                return {"ok": False, "error": f"сайт не ответил: {str(e)[:120]}", "epic": False}
+            page, url = r.text or "", str(getattr(r, "url", "") or "")
+            err = _page_error(page)
+            if r.status_code >= 400 or (err and not re.search(r"очеред|queue|обработ|process|continu|продолж", err, re.I)):
+                msg = err or f"HTTP {r.status_code}"
+                return {"ok": False, "error": msg, "epic": epic_issue(msg)}
+            if epic:
+                return {"ok": True}
+            break                       # открыли заказ по ключу — на новой странице ищем поле кода Epic
+        else:
+            break
+    st = order_status(public_id, base, act.s)
+    if st.get("ok") and st["state"] in ("work", "done"):
+        return {"ok": True}
+    return {"ok": False, "error": "на странице заказа не нашёл поле для нового входа Epic", "epic": False}

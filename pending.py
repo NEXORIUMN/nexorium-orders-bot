@@ -77,6 +77,7 @@ COMMANDS_STATS = ("stats", "stat", "стат", "статистика")
 COMMANDS_AUTO = ("auto", "авто")
 COMMANDS_RETRY = ("retry", "повтор", "repeat")
 COMMANDS_PREMIUM = ("premium", "премиум")
+COMMANDS_CREWLOGIN = ("crewlogin", "relogin", "вход")
 COMMANDS_STUCK = ("stuck", "невыданные")
 COMMANDS_STARSCHECK = ("starscheck", "проверказвезд")
 COMMANDS_OR = ("or", "openrouter")
@@ -882,6 +883,7 @@ HELP = (
     "/stats — статистика продаж: выбор товара и периода (3 дня, неделя, 2 недели, месяц) кнопками\n"
     "/stats 105391677 7 — товар по номеру карточки за 7 дней; /stats crew — поиск по названию; "
     "/stats все 30 — все товары за месяц\n"
+    "/crewlogin 12345678 — Fortnite: сайт просит повторный вход в Epic — попросить покупателя и продолжить тот же заказ\n"
     "/premium 12345678 @username — подарить Telegram Premium по заказу на присланный покупателем ник\n"
     "/retry 12345678 — повторить заказ, где поставщик отказал (не хватило баланса, нет товара), если ничего не куплено\n"
     "/crewtest — проверить активацию Crew через чат (с текстом страницы Epic — шаг с ником, без покупки)\n"
@@ -1080,7 +1082,7 @@ def _handle_message(msg):
              or cmd in COMMANDS_EPORDER or cmd in COMMANDS_STOCK or cmd in COMMANDS_STOCKADD
              or cmd in COMMANDS_STOCKDEL or cmd in COMMANDS_TOSTOCK or cmd in COMMANDS_PROMO or cmd in COMMANDS_CREW
              or cmd in COMMANDS_G2 or cmd in COMMANDS_G2GAME or cmd in COMMANDS_BPA
-             or cmd in COMMANDS_STATS or cmd in COMMANDS_CREWTEST or cmd in COMMANDS_AUTO or cmd in COMMANDS_RETRY or cmd in COMMANDS_PREMIUM or cmd in COMMANDS_STUCK or cmd in COMMANDS_STARSCHECK or cmd in COMMANDS_OR
+             or cmd in COMMANDS_STATS or cmd in COMMANDS_CREWTEST or cmd in COMMANDS_AUTO or cmd in COMMANDS_RETRY or cmd in COMMANDS_PREMIUM or cmd in COMMANDS_CREWLOGIN or cmd in COMMANDS_STUCK or cmd in COMMANDS_STARSCHECK or cmd in COMMANDS_OR
              or cmd in ("start", "help"))
     if not known:
         return
@@ -1337,6 +1339,17 @@ def _handle_message(msg):
             for i in range(0, len(text), 3800):
                 _send(chat_id, html.escape(text[i:i + 3800]), reply_to=msg.get("message_id"))
         threading.Thread(target=work_stuck, daemon=True).start()
+        return
+    if cmd in COMMANDS_CREWLOGIN:
+        def work_relogin():
+            import autodelivery
+            m = re.search(r"\d{5,}", args or "")
+            try:
+                text = autodelivery.crew_relogin(m.group(0)) if m else "Напишите номер заказа: /crewlogin 12345678"
+            except Exception as e:
+                text = f"❌ /crewlogin: ошибка {_hide(e)[:200]}"
+            _send(chat_id, html.escape(text), reply_to=msg.get("message_id"))
+        threading.Thread(target=work_relogin, daemon=True).start()
         return
     if cmd in COMMANDS_PREMIUM:
         def work_premium():

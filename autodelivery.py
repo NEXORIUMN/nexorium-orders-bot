@@ -8470,7 +8470,7 @@ def _premium_buy_step(invoice_id, username, months):
         return
     _set_status(invoice_id, status="manual", error=r.get("error") or "Fragment не купил")
     _notify(f"❗ Заказ {invoice_id}: {title} {months} мес. для {username} — не купил: {r.get('error')}. "
-            f"Денег не тратил, выдайте вручную." + fragment_stars.balance_line())
+            f"Денег не тратил — выдайте вручную или повторите: /retry {invoice_id}" + fragment_stars.balance_line())
 
 
 def _premium_ask(invoice_id, months, username, why):

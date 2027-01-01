@@ -280,6 +280,34 @@ def run_auto(inv, retry=False):
     return head + f"Заказ {inv} (товар {pid}) не на автовыдаче — выполните вручную."
 
 
+def _auto_retry_once():
+    """Разово после запуска: /retry по заказам из products.json → auto_retry (поставщик отказал, ничего не куплено).
+    Каждый номер запускается один раз (сделанные — в auto_retry_done.json); «номер:2» — новая попытка того же заказа."""
+    time.sleep(45)                      # пусть бот и Fragment/поставщики успеют подключиться после деплоя
+    todo = [str(x) for x in (autodelivery._config or {}).get("auto_retry") or [] if re.fullmatch(r"\d{5,}(?::\w+)?", str(x))]
+    path = os.path.join(autodelivery.STATE_DIR, "auto_retry_done.json")
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            done = set(json.load(f))
+    except Exception:
+        done = set()
+    for entry in todo:
+        if entry in done:
+            continue
+        done.add(entry)
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(sorted(done), f)
+        except Exception:
+            pass
+        inv = entry.split(":")[0]
+        try:
+            text = run_auto(inv, retry=True)
+        except Exception as e:
+            text = f"❌ Заказ {inv}: повтор не запустился — {hide(e)[:150]}"
+        notify(f"♻️ Разовый повтор после обновления (/retry {inv}):\n{text}")
+
+
 def get_product_data(product_id):
     """Карточка товара GGSel: название, цена, опции с вариантами. None при ошибке."""
     try:
@@ -604,6 +632,7 @@ def main():
     pending.setup(tg_token=TG_TOKEN, chat_id=TG_CHAT_ID, get_last_sales=get_last_sales,
                   get_order_info=get_order_info, notify=notify, hide=hide, money=money,
                   seen_ids=seen, run_auto=run_auto)
+    threading.Thread(target=_auto_retry_once, name="auto-retry", daemon=True).start()
     stats.setup()
     try:
         thank_you.setup(config=(autodelivery._config or {}).get("thank_you"), send_chat=send_chat,

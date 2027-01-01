@@ -652,23 +652,157 @@ def _reason_premium(e):
     return _reason(e)
 
 
-async def _premium_price(client, months):
-    """(цена в GRAM, в $) за подписку на months месяцев по витрине Fragment."""
-    for p in await client.get_premium_packages():
-        if int(p.months) == int(months):
-            return p.gram, p.usd
-    return None, None
+# Цены Premium pyfragment берёт со страницы fragment.com/premium. Если Fragment поменял вёрстку, библиотека
+# падает с «Fragment returned no Premium packages» — и раньше из-за этого заказ уходил на ручную выдачу, хотя
+# сама покупка (поиск получателя → счёт → оплата) от страницы не зависит. Теперь по порядку:
+# библиотека → свой разбор страницы (терпимый к вёрстке) → точная сумма из счёта Fragment (GRAM) + $ по последней
+# известной цене. Последние удачные цены храним в файле, сбойную страницу — тоже (для разбора).
+PREMIUM_PRICES_FILE = os.path.join(os.getenv("STATE_DIR", ".").strip() or ".", "fragment_premium_prices.json")
+PREMIUM_PAGE_DUMP = os.path.join(os.getenv("STATE_DIR", ".").strip() or ".", "fragment_premium_page.html")
+
+
+def _premium_cache_load():
+    try:
+        with open(PREMIUM_PRICES_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return {int(k): (Decimal(str(v[0])), Decimal(str(v[1])), float(v[2])) for k, v in data.items()}
+    except Exception:
+        return {}
+
+
+def _premium_cache_save(prices):
+    if not prices:
+        return
+    try:
+        data = {str(m): [str(g), str(u), time.time()] for m, (g, u) in prices.items() if g and u}
+        tmp = PREMIUM_PRICES_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        os.replace(tmp, PREMIUM_PRICES_FILE)
+    except Exception as e:
+        print("Цены Premium не сохранены:", e)
+
+
+def _num(int_part, frac=""):
+    try:
+        v = Decimal(re.sub(r"[\s,\u00a0\u202f]", "", str(int_part or "")) + str(frac or ""))
+        return v if v > 0 else None
+    except Exception:
+        return None
+
+
+def parse_premium_html(html):
+    """Свой разбор страницы Premium: {месяцы: (GRAM, $)}. Не зависит от порядка атрибутов и мелкой вёрстки."""
+    html = str(html or "")
+    out = {}
+    inputs = list(re.finditer(r"<input\b[^>]*\bname=[\"']months[\"'][^>]*>", html, re.I))
+    for i, m in enumerate(inputs):
+        v = re.search(r"\bvalue=[\"'](\d+)[\"']", m.group(0))
+        if not v:
+            continue
+        end = inputs[i + 1].start() if i + 1 < len(inputs) else min(len(html), m.end() + 3000)
+        wide = html[m.end():end]
+        close = wide.lower().find("</label>")
+        for block in ([wide[:close]] if close > 0 else []) + [wide]:
+            grams = [_num(a, b) for a, b in re.findall(
+                r"icon-(?:ton|gram)[^\"']*[\"'][^>]*>\s*([\d][\d,\s\u00a0\u202f]*)\s*"
+                r"(?:<span[^>]*>\s*(\.\d+)\s*</span>)?", block, re.I)]
+            usds = [_num(a) for a in re.findall(r"(?:&#0*36;|&#x0*24;|&dollar;|\$)\s*([\d][\d,]*(?:\.\d+)?)",
+                                                block, re.I)]
+            grams, usds = [g for g in grams if g], [u for u in usds if u]
+            if grams and usds:
+                # при скидке рядом может стоять зачёркнутая старая цена — берём меньшую
+                out[int(v.group(1))] = (min(grams), min(usds))
+                break
+    return out
+
+
+async def _premium_packages(client):
+    """{месяцы: (GRAM, $)} с витрины Fragment или {} (страница не разобрана — её копия в файле)."""
+    try:
+        prices = {int(p.months): (p.gram, p.usd) for p in await client.get_premium_packages()}
+        if prices:
+            _premium_cache_save(prices)
+            return prices
+    except Exception as e:
+        print("pyfragment не разобрал цены Premium:", _reason(e))
+    try:
+        from pyfragment.constants.fragment import PREMIUM_PAGE
+        html = await client.fetch_page(PREMIUM_PAGE)
+    except Exception as e:
+        print("Страница Premium на Fragment не загрузилась:", _reason(e))
+        return {}
+    prices = parse_premium_html(html)
+    if prices:
+        _premium_cache_save(prices)
+        return prices
+    try:
+        with open(PREMIUM_PAGE_DUMP, "w", encoding="utf-8") as f:
+            f.write(html)
+    except Exception:
+        pass
+    i = html.find("months")
+    print("Цены Premium на странице Fragment не найдены. Кусок страницы:",
+          _hide(re.sub(r"\s+", " ", html[max(0, i - 300):i + 900] if i >= 0 else html[:1200])))
+    return {}
+
+
+async def _premium_invoice_gram(client, recipient_token, months):
+    """Точная сумма к оплате в GRAM из счёта Fragment (счёт не оплачивается и истекает сам)."""
+    from pyfragment.domains.payments.invoice import create_invoice, request_transaction
+    from pyfragment.domains.purchases.premium import PREMIUM_FLOW
+    from pyfragment.utils.transaction import extract_message, unsigned_int
+    await PREMIUM_FLOW.open(client)
+    req_id = await create_invoice(client, PREMIUM_FLOW, {"recipient": recipient_token, "months": months,
+                                                         "payment_method": _pay_method()})
+    tx = await request_transaction(client, PREMIUM_FLOW, req_id, {"show_sender": int(SHOW_SENDER)})
+    return Decimal(unsigned_int(extract_message(tx).get("amount"))) / Decimal(10 ** 9)
+
+
+async def _premium_price(client, months, recipient_token=None):
+    """(цена в GRAM, в $) за подписку на months месяцев. Витрина не разобрана → GRAM из счёта (если знаем
+    получателя), $ — по последней известной цене (или по курсу из прошлой цены). Ничего не узнали → (None, None)."""
+    months = int(months)
+    prices = await _premium_packages(client)
+    if months in prices:
+        return prices[months]
+    cache = _premium_cache_load()
+    gram = usd = None
+    if recipient_token and not PAY_USDT:
+        try:
+            gram = await _premium_invoice_gram(client, recipient_token, months)
+        except Exception as e:
+            print("Сумма счёта Premium не получена:", _reason_premium(e))
+    if months in cache:
+        usd = cache[months][1]
+        if gram is None:
+            gram = cache[months][0]
+    elif gram is not None and cache:
+        g, u, _t = next(iter(cache.values()))
+        usd = (gram * u / g).quantize(Decimal("0.01")) if g else None
+    if gram is not None and usd is None:
+        try:                                   # курс GRAM→$ по цене звёзд (их цены идут через API, не страницу)
+            sg, su = await _price(client, 1000)
+            if sg and su:
+                usd = (gram * su / sg).quantize(Decimal("0.01"))
+        except Exception:
+            pass
+    return gram, usd
 
 
 def premium_prices():
     """{месяцы: (GRAM, $)} или None."""
     async def go():
-        return await (await _get_client()).get_premium_packages()
+        return await _premium_packages(await _get_client())
     try:
-        return {int(p.months): (p.gram, p.usd) for p in _run(go(), timeout=90)}
+        got = _run(go(), timeout=90)
     except Exception as e:
         print("Цены Premium на Fragment не получены:", _reason(e))
-        return None
+        got = None
+    if got:
+        return got
+    cache = _premium_cache_load()
+    return {m: (g, u) for m, (g, u, _t) in cache.items()} or None
 
 
 async def _premium_history_count(client, username, months):
@@ -744,7 +878,7 @@ async def _premium_buy(username, months, on_paying, stage):
     client = await _get_client()
     res = {"status": "skip", "username": username, "months": months}
     try:
-        await client.check_premium_recipient(username, months)
+        recipient = await client.check_premium_recipient(username, months)
     except UserNotFoundError:
         return {**res, "status": "bad_username", "error": "получатель не найден на Fragment"}
     except AlreadySubscribedError as e:
@@ -752,10 +886,12 @@ async def _premium_buy(username, months, on_paying, stage):
     except Exception as e:
         return {**res, "error": _reason(e)}
     try:
-        gram, usd = await _premium_price(client, months)
+        gram, usd = await _premium_price(client, months, getattr(recipient, "recipient", None))
         gram_bal, usdt_bal, _state = await _balance(client)
     except Exception as e:
         return {**res, "error": _reason(e)}
+    if gram is None and usd is None:
+        return {**res, "error": "Fragment не показал цену Premium (ни на странице, ни в счёте)"}
     res.update(gram=gram, usd=usd)
     need_gram, need_usd = Decimal(str(gram or 0)), Decimal(str(usd or 0))
     with _money_lock:

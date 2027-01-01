@@ -3868,21 +3868,23 @@ def stock_from_order(invoice_id, force=False):
 def _relogin_import_once():
     """Разово: заказы из products.json → crew_relogin (сайт ждал повторный вход в Epic) — просим покупателя войти
     заново и продолжаем тот же заказ активации. Повторно не запускается (список сделанных — в epic_relogin_done.json)."""
-    todo = [str(x) for x in (_config or {}).get("crew_relogin") or [] if str(x).isdigit()]
+    # запись «номер» или «номер:попытка» — новая попытка (другой суффикс) запускается заново
+    todo = [str(x) for x in (_config or {}).get("crew_relogin") or [] if re.fullmatch(r"\d{5,}(?::\w+)?", str(x))]
     path = os.path.join(STATE_DIR, "epic_relogin_done.json")
     try:
         with open(path, "r", encoding="utf-8") as f:
             done = set(json.load(f))
     except Exception:
         done = set()
-    for inv in todo:
-        if inv in done:
+    for entry in todo:
+        if entry in done:
             continue
+        inv = entry.split(":")[0]
         try:
             text = crew_relogin(inv)
         except Exception as e:
             text = f"Заказ {inv}: повторный вход не запущен — {_hide(e)[:150]}"
-        done.add(inv)
+        done.add(entry)
         try:
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(sorted(done), f)
@@ -4972,13 +4974,14 @@ def _epic_finish(invoice_id, rec, product, nick=None):
                 f"активирован через чат на аккаунт {nick}")
 
 
-def _epic_relogin_ask(invoice_id, rec, product, first=False):
+def _epic_relogin_ask(invoice_id, rec, product, first=False, sorry=False):
     """Сайт ждёт повторный вход в Epic (needs_login): просим у покупателя свежий код, заказ тот же."""
     tries = int(rec.get("epic_relogin_tries") or 0) + (1 if first else 0)
     _epic_sessions.pop(invoice_id, None)
     _set_status(invoice_id, status="await_epic_relogin", epic_relogin_since=rec.get("epic_relogin_since") or time.time(),
                 epic_relogin_tries=tries, epic_seen=_chat_max_id(invoice_id))
-    _send_chat(invoice_id, MSG_EPIC_RELOGIN.format(title=_epic_title(rec, product), link=_epic_link(product)))
+    _send_chat(invoice_id, ("Извините за неудобство: прошлые коды не дошли из-за сбоя на нашей стороне. " if sorry else "")
+               + MSG_EPIC_RELOGIN.format(title=_epic_title(rec, product), link=_epic_link(product)))
     if first:
         _notify(f"🔐 Заказ {invoice_id}: сайт активации просит повторный вход в Epic (needs_login) — попросил покупателя "
                 f"прислать новый код, продолжу тот же заказ сам (новой покупки не будет).")
@@ -5002,8 +5005,9 @@ def crew_relogin(invoice_id):
     if st.get("ok") and st["state"] == "work":
         _set_status(inv, status="epic_activating", epic_confirm_at=time.time(), epic_checked=0)
         return f"⏳ Заказ {inv}: активация на сайте идёт — слежу за ней, повторный вход не нужен."
+    sorry = int(rec.get("epic_relogin_tries") or 0) >= 2
     _set_status(inv, epic_relogin_since=time.time(), epic_relogin_tries=0)
-    _epic_relogin_ask(inv, _get_record(inv) or rec, _epic_product(rec), first=True)
+    _epic_relogin_ask(inv, _get_record(inv) or rec, _epic_product(rec), first=True, sorry=sorry)
     return f"🔐 Заказ {inv}: попросил покупателя заново войти в Epic — как пришлёт код, продолжу тот же заказ сам."
 
 

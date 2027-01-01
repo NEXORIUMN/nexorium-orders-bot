@@ -502,6 +502,8 @@ def reauth(public_id, keys, epic_code, base=None):
     """
     Заказ активации в статусе needs_login («New sign-in needed»): открыть его по ключу (страница «Open my order»,
     новая покупка не делается) и отправить свежий код Epic того же аккаунта. -> {"ok": True} | {"ok": False, "error", "epic"}
+    Надписи на странице заказа до отправки кода (например «Epic authorization expired» — это статус заказа)
+    ошибкой не считаются: ответ сайта оцениваем только после отправки кода Epic.
     """
     act = Activation(base)
     path = f"/fortnite/{public_id}"
@@ -510,35 +512,60 @@ def reauth(public_id, keys, epic_code, base=None):
     except Exception as e:
         return {"ok": False, "error": f"сайт не ответил: {str(e)[:120]}", "epic": False}
     page, url = r.text or "", str(getattr(r, "url", "") or "")
-    for _ in range(3):
+    opened, visited, status_note = False, set(), None
+    for _ in range(5):
         forms, loose = _forms(page)
-        for form in forms + [{"action": "", "fields": loose}]:
-            fields = form["fields"]
-            epic, codes = _epic_field(fields), _codes_field(fields)
-            if not (epic or codes):
-                continue
-            data = {f["name"]: f["value"] for f in fields if f.get("name") and f["type"] == "hidden"}
-            data.update({f["name"]: f["value"] for f in fields if f["tag"] == "button" and f.get("name") and f.get("value")})
-            if codes:
-                data[codes["name"]] = "\n".join(keys)
-            if epic:
-                data[epic["name"]] = epic_code
-            action = form.get("action") or urlparse(url).path or path
+        cands = forms + [{"action": "", "fields": loose}]
+        epic_form = next((f for f in cands if _epic_field(f["fields"])), None)
+        codes_form = next((f for f in cands if _codes_field(f["fields"]) and not _epic_field(f["fields"])), None)
+        form = epic_form or (codes_form if not opened else None)
+        if form is None:
+            # кнопка/ссылка «обновить вход» на отдельную страницу
+            link = next((m.group(1) for m in re.finditer(r'href="([^"]*(?:reauth|re-?login|sign-?in|login)[^"]*)"', page, re.I)
+                         if m.group(1) not in visited and "epicgames.com" not in m.group(1)), None)
+            status_note = status_note or _page_error(page)
+            if not link:
+                break
+            visited.add(link)
             try:
-                r = act._post(action, data, url or act.base + path)
+                r = act._get(link)
             except Exception as e:
                 return {"ok": False, "error": f"сайт не ответил: {str(e)[:120]}", "epic": False}
             page, url = r.text or "", str(getattr(r, "url", "") or "")
-            err = _page_error(page)
-            if r.status_code >= 400 or (err and not re.search(r"очеред|queue|обработ|process|continu|продолж", err, re.I)):
-                msg = err or f"HTTP {r.status_code}"
-                return {"ok": False, "error": msg, "epic": epic_issue(msg)}
-            if epic:
+            continue
+        fields = form["fields"]
+        epic, codes = _epic_field(fields), _codes_field(fields)
+        data = {f["name"]: f["value"] for f in fields if f.get("name") and f["type"] == "hidden"}
+        data.update({f["name"]: f["value"] for f in fields if f["tag"] == "button" and f.get("name") and f.get("value")})
+        if codes:
+            data[codes["name"]] = "\n".join(keys)
+        if epic:
+            data[epic["name"]] = epic_code
+        action = form.get("action") or urlparse(url).path or path
+        try:
+            r = act._post(action, data, url or act.base + path)
+        except Exception as e:
+            return {"ok": False, "error": f"сайт не ответил: {str(e)[:120]}", "epic": False}
+        page, url = r.text or "", str(getattr(r, "url", "") or "")
+        if not epic:
+            # открыли заказ по ключу; ошибкой считаем только отказ сайта или ту же форму ключа снова
+            opened = True
+            if r.status_code >= 400:
+                msg = _page_error(page) or f"HTTP {r.status_code}"
+                return {"ok": False, "error": f"заказ не открылся по ключу: {msg}", "epic": False}
+            status_note = _page_error(page)
+            continue
+        err = _page_error(page)
+        if r.status_code >= 400 or (err and not re.search(r"очеред|queue|обработ|process|continu|продолж|success|успеш",
+                                                         err, re.I)):
+            st = order_status(public_id, base, act.s)      # надпись могла остаться со старого статуса — проверяем
+            if st.get("ok") and st["state"] in ("work", "done"):
                 return {"ok": True}
-            break                       # открыли заказ по ключу — на новой странице ищем поле кода Epic
-        else:
-            break
+            msg = err or f"HTTP {r.status_code}"
+            return {"ok": False, "error": msg, "epic": epic_issue(msg)}
+        return {"ok": True}
     st = order_status(public_id, base, act.s)
     if st.get("ok") and st["state"] in ("work", "done"):
         return {"ok": True}
-    return {"ok": False, "error": "на странице заказа не нашёл поле для нового входа Epic", "epic": False}
+    return {"ok": False, "error": "на странице заказа не нашёл поле для нового входа Epic"
+                                  + (f" (на странице: {status_note[:150]})" if status_note else ""), "epic": False}

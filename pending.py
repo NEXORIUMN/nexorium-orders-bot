@@ -84,6 +84,19 @@ COMMANDS_STARSCHECK = ("starscheck", "проверказвезд")
 COMMANDS_OR = ("or", "openrouter")
 
 
+def _mask_secrets(text):
+    """Для вывода переписки в группу: почта, пароли, коды Epic и ключи не показываются целиком."""
+    t = str(text or "")
+    t = re.sub(r"\b[0-9a-fA-F]{32}\b", "[код Epic скрыт]", t)
+    t = re.sub(r"([\w.+-]{1,2})[\w.+-]*@([\w-]+(?:\.[\w-]+)+)", r"\1***@\2", t)
+    one = t.strip()
+    # одно «слово» с цифрами и буквами/символами (пароль, ключ) — скрываем; номера заказов и обычные слова — нет
+    if " " not in one and 6 <= len(one) <= 64 and "***@" not in one and not one.isdigit() \
+            and re.search(r"\d", one) and re.search(r"[^\d]", one) and not one.startswith(("@", "http")):
+        t = one[:2] + "•" * 6 + " [скрыто]"
+    return t
+
+
 def _chat_text(inv):
     """Что бот видит в чате заказа и в каком состоянии автовыдача — для разбора задержек."""
     import autodelivery
@@ -104,7 +117,7 @@ def _chat_text(inv):
     lines.append(f"Чат: {len(msgs)} сообщ." + (f", поля: {', '.join(sorted(msgs[0].keys()))}" if msgs else ""))
     for m in msgs[-6:]:
         who = "покупатель" if autodelivery._is_buyer(m) else "продавец/бот"
-        text = str(m.get("message") or "").replace("\n", " ")[:40]
+        text = _mask_secrets(str(m.get("message") or "")).replace("\n", " ")[:40]
         ready = " ✅«Готов»" if autodelivery._is_buyer(m) and autodelivery._READY_RE.search(text) else ""
         lines.append(f"• id {m.get('id')} · {who} (buyer={m.get('buyer')}, seller={m.get('seller')}) · {text}{ready}")
     return "\n".join(lines)

@@ -4941,8 +4941,9 @@ def _fn_stock_take(invoice_id, group, value, n):
     return []
 
 
-def _epic_order_gone(invoice_id):
-    """Покупатель вернул деньги / заказ отменён? -> "refunded" | "cancelled" | None (оплачен или не узнали)."""
+def _epic_order_gone(invoice_id, refuted_ok=False):
+    """Покупатель вернул деньги / заказ отменён? -> "refunded" | "cancelled" | None (оплачен или не узнали).
+    refuted_ok — ещё и «покупатель оспорил/отказался» (для заказов, где ключ покупателю не показывали)."""
     try:
         import pending
         get = pending._h.get("get_order_info")
@@ -4950,7 +4951,7 @@ def _epic_order_gone(invoice_id):
         if not info:
             return None
         st = pending.classify(pending._raw_status(info))
-        return st if st in ("refunded", "cancelled") else None
+        return st if st in ("refunded", "cancelled") or (refuted_ok and st == "refuted") else None
     except Exception as e:
         print(f"Заказ {invoice_id}: статус GGSel не получен:", _hide(e)[:120])
         return None
@@ -5209,12 +5210,46 @@ def _epic_watch_loop():
         time.sleep(EPIC_EVERY)
 
 
+EPIC_MANUAL_GONE_DAYS = 7       # ручные заказы с купленными ключами: следим за возвратом денег неделю
+EPIC_MANUAL_GONE_EVERY = 600
+
+
+def _epic_manual_gone(inv, rec):
+    """Заказ ушёл на ручную выдачу, ключи куплены, покупатель их не видел. Деньги вернули / заказ отменили →
+    ключи (если не активированы) — в запас. Раньше возврат проверялся только пока бот ждал код Epic."""
+    keys = list(rec.get("epic_keys") or [])
+    if not keys or rec.get("pup_codes_sent") or rec.get("epic_done") or rec.get("stocked_at"):
+        return
+    if time.time() - float(rec.get("ts") or 0) > EPIC_MANUAL_GONE_DAYS * 86400:
+        return
+    if time.time() - float(rec.get("epic_gone_checked") or 0) < EPIC_MANUAL_GONE_EVERY:
+        return
+    _set_status(inv, epic_gone_checked=time.time())
+    gone = _epic_order_gone(inv)
+    if not gone:
+        return
+    try:
+        checks = _bpa_key_results(rec, keys)
+    except Exception:
+        checks = []
+    used = [k for k, c in zip(keys, checks) if c.get("ok") and c.get("done")]
+    if used:
+        _set_status(inv, stocked_at=time.time())          # больше не проверяем
+        _notify(f"⚠️ Заказ {inv}: деньги вернули, но ключ уже активирован ({', '.join(_mask(k) for k in used)}) — "
+                f"в запас не кладу.")
+        return
+    _fn_stock_put(inv, "покупатель вернул деньги (ручной заказ)" if gone == "refunded" else "заказ отменён")
+
+
 def _epic_watch_once():
     import bypriceactivate
     with _lock:
         state = _load_state()
     for inv, rec in state.items():
         status = rec.get("status")
+        if status == "manual" and "#" not in inv:
+            _epic_manual_gone(inv, rec)
+            continue
         if status not in ("await_epic", "await_epic_nick", "epic_activating", "await_epic_relogin"):
             continue
         product = _epic_product(rec)
@@ -5274,9 +5309,10 @@ def _epic_watch_once():
         if time.time() - float(rec.get("epic_gone_checked") or 0) > EPIC_GONE_EVERY or \
                 (status == "await_epic" and waited > EPIC_WAIT_HOURS * 3600):
             _set_status(inv, epic_gone_checked=time.time())
-            gone = _epic_order_gone(inv)
+            gone = _epic_order_gone(inv, refuted_ok=True)      # ключ покупателю не показывали — можно и при отказе
             if gone:
-                _fn_stock_put(inv, "покупатель вернул деньги" if gone == "refunded" else "заказ отменён")
+                _fn_stock_put(inv, {"refunded": "покупатель вернул деньги", "refuted": "покупатель отказался от заказа "
+                                    "на GGSel"}.get(gone, "заказ отменён"))
                 continue
         if status == "await_epic" and rec.get("epic_wait_stock"):
             if time.time() - float(rec.get("epic_wait_since") or time.time()) > EPIC_STOCK_WAIT_H * 3600:

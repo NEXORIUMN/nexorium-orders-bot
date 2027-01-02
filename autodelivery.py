@@ -605,6 +605,7 @@ def _stock_import_safe():
         print("Запас кодов: перенос не удался", _hide(e)[:200])
     try:
         _relogin_import_once()
+        _epic_again_import_once()
     except Exception as e:
         print("Повторный вход Epic: разовый запуск не удался", _hide(e)[:200])
 
@@ -4596,6 +4597,10 @@ EPIC_STATUS_MIN = 20          # столько ждём начисления п�
 EPIC_STOCK_EVERY = 180        # сек между проверками наличия активаций на сайте, пока его нет
 EPIC_STOCK_WAIT_H = 8         # столько ждём, пока у сайта появятся активации; дальше — менеджер
 EPIC_RELOGIN_HOURS = 24       # столько ждём повторный вход покупателя (needs_login)
+EPIC_CONFIRM_EVERY = 90       # сек: подтверждение без ответа сайта — проверяем статус и повторяем подтверждение
+EPIC_CONFIRM_RETRIES = 25     # столько повторов подтверждения (в пределах EPIC_CONFIRM_MIN от ввода кода)
+EPIC_SITE_EVERY = 120         # сек: сайт активации не отвечает — так часто проверяем, ожил ли
+EPIC_RESTARTS = 2             # столько раз сами просим новый код после сбоя сайта; дальше — менеджер
 EPIC_LINK = ("https://www.epicgames.com/id/login/switch-account?redirect_uri=https%3A%2F%2Fwww.epicgames.com"
              "%2Fid%2Fapi%2Fredirect%3Fflow%3Dlogin%26responseType%3Dcode%26clientId%3Daf43dc71dd91452396fcdffbd7a8e8a9")
 _EPIC_YES = re.compile(r"^\s*(?:да|дa|ага|верно|правильно|подтверждаю|yes|y|ok|ок|окей|\+|го|давай|он|мой)\b", re.I)
@@ -4624,6 +4629,12 @@ MSG_EPIC_SIGNIN = ("На странице нет кода — значит, вх
 MSG_EPIC_AGAIN = "Подтверждение устарело. Откройте ссылку ещё раз и пришлите новый текст:\n{link}"
 MSG_EPIC_OTHER = "Хорошо. Откройте ссылку, выберите нужный аккаунт Epic и пришлите новый текст:\n{link}"
 MSG_EPIC_WORKING = "⏳ Активирую, обычно это 1–3 минуты…"
+MSG_EPIC_SITE = ("⏳ Сайт активации сейчас не отвечает — это временно, ваш заказ закреплён за вами. Ничего делать не "
+                 "нужно: как только он заработает, я напишу здесь.")
+MSG_EPIC_SITE_BACK = ("✅ Активация снова доступна! Откройте ссылку, войдите в аккаунт Epic и сразу пришлите текст "
+                      "со страницы:\n{link}")
+MSG_EPIC_SITE_AGAIN = ("Извините за задержку: сайт активации не подтвердил активацию. Заказ цел — откройте ссылку ещё раз "
+                       "и пришлите новый текст со страницы, активирую сразу:\n{link}")
 MSG_EPIC_REMIND = "Жду текст со страницы Epic, чтобы активировать {title}. Ссылка для входа:\n{link}"
 MSG_EPIC_DONE = ("✅ Готово! {title} начислен на аккаунт Epic {nick}. Если в игре не видно — перезапустите Fortnite.\n\n"
                  "Подтвердите, пожалуйста, заказ и оставьте отзыв 🙏 Приятной игры! 💙")
@@ -5068,6 +5079,7 @@ def _epic_manual(invoice_id, why, tell_buyer=True):
             f"{', '.join(_mask(c) for c in rec.get('epic_keys') or [])} ({rec.get('epic_supplier')}).\n"
             + (f"Заказ на сайте активации: {page} (открывается по ключу, новой покупки не будет). " if page else "")
             + (f"Повторный вход покупателя: /crewlogin {invoice_id}. " if pid else "")
+            + f"Попросить новый код и активировать тот же ключ заново: /epicagain {invoice_id}. "
             + "Новый ключ через /crew НЕ покупайте — ключи по заказу уже есть.")
 
 
@@ -5094,6 +5106,7 @@ def _epic_try_code(invoice_id, rec, product, code):
     if res.get("ok"):
         nick = res.get("nick") or "(ник не прочитался)"
         _epic_sessions[invoice_id] = {"act": act, "ts": time.time()}
+        _set_status(invoice_id, epic_prep_id=res.get("public_id"), epic_wait_site=False)
         if product.get("chat_confirm_nick", True):
             _set_status(invoice_id, status="await_epic_nick", epic_nick=res.get("nick"), epic_nick_at=time.time())
             _send_chat(invoice_id, MSG_EPIC_NICK.format(nick=nick, title=title, link=link))
@@ -5115,6 +5128,9 @@ def _epic_try_code(invoice_id, rec, product, code):
             _notify(f"⏳ Заказ {invoice_id}: сайт активации — «{err[:150]}». Ключи не тронуты; покупателю написал, "
                     f"что нужно подождать. Как появятся места — сам попрошу новый код (жду до {EPIC_STOCK_WAIT_H} ч).")
         return
+    if not res.get("epic") and bypriceactivate.site_issue(err):
+        _epic_site_wait(invoice_id, rec, err)
+        return
     tried = int(rec.get("epic_codes_tried") or 0) + 1
     _set_status(invoice_id, epic_codes_tried=tried, epic_last_error=err[:200])
     if res.get("epic") and tried < EPIC_MAX_CODES:
@@ -5122,7 +5138,41 @@ def _epic_try_code(invoice_id, rec, product, code):
         if tried >= 2:
             _notify(f"ℹ️ Заказ {invoice_id}: код Epic не подошёл уже {tried} раз(а) ({err[:150]}). Попросил новый.")
         return
+    if rec.get("epic_confirm_sent"):
+        # раньше по этому заказу уже отправляли подтверждение — ключ мог уйти в активацию, покупателю его не шлём
+        _epic_manual(invoice_id, f"сайт активации: {err[:200]} (подтверждение уже отправлялось — "
+                                 f"проверьте ключ через /fncheck)")
+        return
     _epic_fallback(invoice_id, f"сайт активации: {err[:200]}")
+
+
+def _epic_site_wait(invoice_id, rec, err):
+    """Сайт активации не ответил (таймаут, 5xx): ключ не тронут — ждём, пока сайт оживёт, потом просим новый код."""
+    first = not rec.get("epic_wait_site")
+    _epic_sessions.pop(invoice_id, None)
+    _set_status(invoice_id, status="await_epic", epic_wait_site=True, epic_last_error=str(err)[:200],
+                epic_site_since=rec.get("epic_site_since") if not first else time.time(), epic_site_checked=time.time())
+    if first or time.time() - float(rec.get("epic_site_msg_at") or 0) > 1800:
+        _set_status(invoice_id, epic_site_msg_at=time.time())
+        _send_chat(invoice_id, MSG_EPIC_SITE)
+    if first:
+        _notify(f"⏳ Заказ {invoice_id}: сайт активации не отвечает ({str(err)[:150]}). Ключ не тронут; покупателю "
+                f"написал подождать. Проверяю сайт каждые {EPIC_SITE_EVERY // 60} мин — как оживёт, сам попрошу "
+                f"новый код (жду до {EPIC_STOCK_WAIT_H} ч).")
+
+
+def _epic_restart(invoice_id, rec, product, why):
+    """Активация не подтвердилась из-за сайта, ключи не использованы — сами просим у покупателя новый код."""
+    n = int(rec.get("epic_restarts") or 0)
+    if n >= EPIC_RESTARTS:
+        _epic_manual(invoice_id, f"{why}; уже {n} раз(а) просил новый код — дальше вручную")
+        return
+    _epic_sessions.pop(invoice_id, None)
+    _set_status(invoice_id, status="await_epic", epic_restarts=n + 1, epic_codes_tried=0, epic_confirm_unsure=False,
+                epic_since=time.time(), epic_reminded=False, epic_seen=_chat_max_id(invoice_id))
+    _send_chat(invoice_id, MSG_EPIC_SITE_AGAIN.format(link=_epic_link(product)))
+    _notify(f"🔁 Заказ {invoice_id}: {why}. Ключи не использованы — попросил у покупателя новый код, "
+            f"активирую заново сам (попытка {n + 2}).")
 
 
 def _epic_confirm(invoice_id, rec, product):
@@ -5133,10 +5183,17 @@ def _epic_confirm(invoice_id, rec, product):
         _set_status(invoice_id, status="await_epic")
         _send_chat(invoice_id, MSG_EPIC_AGAIN.format(link=link))
         return
+    _set_status(invoice_id, epic_confirm_sent=True)
     res = sess["act"].confirm()
     if not res.get("ok"):
         if res.get("unknown"):
-            _epic_manual(invoice_id, f"подтверждение без ответа сайта ({res.get('error')})")
+            # ответа нет — но подтверждение могло пройти. Не бросаем заказ: проверяем статус и повторяем сами
+            _set_status(invoice_id, status="epic_activating", epic_public_id=sess["act"].public_id,
+                        epic_confirm_unsure=True, epic_confirm_retries=0, epic_confirm_at=time.time(),
+                        epic_checked=time.time(), epic_status_fails=0)
+            _send_chat(invoice_id, MSG_EPIC_WORKING)
+            _notify(f"⏳ Заказ {invoice_id}: сайт активации не ответил на подтверждение ({str(res.get('error'))[:120]}). "
+                    f"Проверяю статус и повторяю подтверждение сам — новый ключ НЕ покупайте.")
         else:
             # сайт отказал до начала активации — ключ не использован, отдаём его покупателю
             _epic_fallback(invoice_id, f"подтверждение не принято: {str(res.get('error'))[:200]}")
@@ -5171,6 +5228,116 @@ def _epic_relogin_ask(invoice_id, rec, product, first=False, sorry=False):
     if first:
         _notify(f"🔐 Заказ {invoice_id}: сайт активации просит повторный вход в Epic (needs_login) — попросил покупателя "
                 f"прислать новый код, продолжу тот же заказ сам (новой покупки не будет).")
+
+
+def _epic_confirm_retry(inv, rec, product):
+    """Подтверждение ушло без ответа сайта: статус → готово / идёт / повторить подтверждение / новый код."""
+    import bypriceactivate
+    sess = _epic_sessions.get(inv)
+    st = sess["act"].status() if sess else bypriceactivate.order_status(rec.get("epic_public_id"), rec.get("epic_base"))
+    if st.get("ok") and st["state"] == "done":
+        _epic_finish(inv, rec, product, st.get("nick"))
+        return
+    if st.get("ok") and st["state"] == "login":
+        _set_status(inv, epic_confirm_unsure=False)
+        _epic_relogin_ask(inv, _get_record(inv) or rec, product, first=True)
+        return
+    if st.get("ok") and st["state"] in ("failed", "partial"):
+        _set_status(inv, epic_confirm_unsure=False)
+        _epic_manual(inv, f"сайт активации: {st['state']} ({st.get('raw', '')[:200]})")
+        return
+    tries = int(rec.get("epic_confirm_retries") or 0)
+    if sess and time.time() - sess["ts"] < EPIC_CONFIRM_MIN * 60 and tries < EPIC_CONFIRM_RETRIES:
+        _set_status(inv, epic_confirm_retries=tries + 1)
+        res = sess["act"].confirm()
+        if res.get("ok"):
+            _set_status(inv, epic_confirm_unsure=False, epic_confirm_at=time.time(), epic_checked=0,
+                        epic_public_id=res.get("public_id") or rec.get("epic_public_id"))
+            _notify(f"✅ Заказ {inv}: сайт активации принял подтверждение (повтор {tries + 1}) — жду начисления.")
+        elif not res.get("unknown"):
+            # сайт ответил, но не «принято» — часто значит «уже подтверждено»; дальше решит обычная проверка статуса
+            _set_status(inv, epic_confirm_unsure=False, epic_checked=0, epic_last_error=str(res.get("error"))[:200])
+        return
+    # повторять больше нечем (бот перезапускался или вход на сайте истёк): ключ не использован — новый код
+    keys = list(rec.get("epic_keys") or [])
+    try:
+        checks = _bpa_key_results(rec, keys)
+    except Exception:
+        checks = []
+    if checks and all(c.get("ok") and c.get("done") for c in checks):
+        _epic_finish(inv, rec, product, next((c.get("nick") for c in checks if c.get("nick")), None))
+        return
+    if st.get("ok") and st["state"] == "work" and tries and time.time() - float(rec.get("epic_confirm_at") or 0) < \
+            EPIC_STATUS_MIN * 60:
+        return                          # сайт показывает «в работе» — ещё подождём
+    _set_status(inv, epic_confirm_unsure=False)
+    _epic_restart(inv, rec, product, "сайт активации так и не подтвердил активацию")
+
+
+def epic_again(invoice_id):
+    """/epicagain <заказ>: активация через чат сорвалась из-за сайта — проверить ключ и, если он не использован,
+    попросить у покупателя новый код и активировать тот же ключ заново (новой покупки нет)."""
+    if _config is None:
+        load_config()
+    inv = str(invoice_id).strip()
+    rec = _get_record(inv) or {}
+    keys = list(rec.get("epic_keys") or [])
+    if not keys:
+        return f"Заказ {inv}: ключей активации через чат по нему нет — перезапускать нечего."
+    if rec.get("epic_done") or rec.get("status") == "done":
+        return f"Заказ {inv} уже активирован."
+    if rec.get("status") in ("await_epic", "await_epic_nick", "epic_activating", "await_epic_relogin") \
+            and not rec.get("epic_wait_site"):
+        return f"Заказ {inv} уже в работе ({rec.get('status')}) — бот ведёт его сам."
+    if rec.get("status") == "stocked":
+        return f"Заказ {inv}: ключи уже в запасе — перезапускать нечего."
+    product = _epic_product(rec)
+    import bypriceactivate
+    if rec.get("epic_public_id"):
+        st = bypriceactivate.order_status(rec.get("epic_public_id"), rec.get("epic_base"))
+        if st.get("ok") and st["state"] == "done":
+            _epic_finish(inv, rec, product, st.get("nick"))
+            return f"✅ Заказ {inv}: сайт показывает, что активация прошла — закрыл заказ, покупателю написал."
+    checks = _bpa_key_results(rec, keys)
+    if checks and all(c.get("ok") and c.get("done") for c in checks):
+        _epic_finish(inv, rec, product, next((c.get("nick") for c in checks if c.get("nick")), None))
+        return f"✅ Заказ {inv}: ключ уже активирован — закрыл заказ, покупателю написал."
+    if any(c.get("ok") and c.get("done") for c in checks):
+        return f"❗ Заказ {inv}: часть ключей уже активирована — разберите вручную (/fncheck)."
+    _epic_sessions.pop(inv, None)
+    # epic_confirm_sent: прошлая попытка могла дойти до подтверждения — при отказе сайта ключ покупателю не шлём
+    _set_status(inv, status="await_epic", error=None, epic_codes_tried=0, epic_confirm_unsure=False,
+                epic_wait_site=False, epic_wait_stock=False, epic_since=time.time(), epic_reminded=False,
+                epic_seen=_chat_max_id(inv), epic_restarts=int(rec.get("epic_restarts") or 0), epic_confirm_sent=True)
+    _send_chat(inv, MSG_EPIC_SITE_AGAIN.format(link=_epic_link(product)))
+    note = "" if all(c.get("ok") for c in checks) else " (сайт активации ключ не проверил — если он уже активирован, бот это увидит)"
+    return f"🔁 Заказ {inv}: ключ не использован{note} — попросил у покупателя новый код, активирую заново сам."
+
+
+def _epic_again_import_once():
+    """Разово: заказы из products.json → epic_again (активация сорвалась из-за сайта) — перезапуск /epicagain."""
+    todo = [str(x) for x in (_config or {}).get("epic_again") or [] if re.fullmatch(r"\d{5,}(?::\w+)?", str(x))]
+    path = os.path.join(STATE_DIR, "epic_again_done.json")
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            done = set(json.load(f))
+    except Exception:
+        done = set()
+    for entry in todo:
+        if entry in done:
+            continue
+        inv = entry.split(":")[0]
+        try:
+            text = epic_again(inv)
+        except Exception as e:
+            text = f"Заказ {inv}: перезапуск активации не сработал — {_hide(e)[:150]}"
+        done.add(entry)
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(sorted(done), f)
+        except Exception:
+            pass
+        _notify(text)
 
 
 def crew_relogin(invoice_id):
@@ -5281,6 +5448,11 @@ def _epic_watch_once():
                 _epic_manual(inv, f"повторный вход не принят: {str(res.get('error'))[:200]} "
                                   f"(активация {rec.get('epic_public_id')})")
             continue
+        if status == "epic_activating" and rec.get("epic_confirm_unsure"):
+            if time.time() - float(rec.get("epic_checked") or 0) >= EPIC_CONFIRM_EVERY:
+                _set_status(inv, epic_checked=time.time())
+                _epic_confirm_retry(inv, rec, product)
+            continue
         if status == "epic_activating":
             if time.time() - float(rec.get("epic_checked") or 0) < 8:
                 continue
@@ -5314,6 +5486,20 @@ def _epic_watch_once():
                 _fn_stock_put(inv, {"refunded": "покупатель вернул деньги", "refuted": "покупатель отказался от заказа "
                                     "на GGSel"}.get(gone, "заказ отменён"))
                 continue
+        if status == "await_epic" and rec.get("epic_wait_site"):
+            if time.time() - float(rec.get("epic_site_since") or time.time()) > EPIC_STOCK_WAIT_H * 3600:
+                _epic_manual(inv, f"{EPIC_STOCK_WAIT_H} ч сайт активации не отвечает "
+                                  f"({str(rec.get('epic_last_error') or '')[:150]}). Ключи не использованы")
+                continue
+            if time.time() - float(rec.get("epic_site_checked") or 0) > EPIC_SITE_EVERY:
+                _set_status(inv, epic_site_checked=time.time())
+                alive, _err = bypriceactivate.site_ok(rec.get("epic_base"))
+                if alive:
+                    _set_status(inv, epic_wait_site=False, epic_site_since=None, epic_since=time.time(),
+                                epic_reminded=False, epic_codes_tried=0)
+                    _send_chat(inv, MSG_EPIC_SITE_BACK.format(link=link))
+                    _notify(f"✅ Заказ {inv}: сайт активации снова отвечает — попросил у покупателя новый код.")
+                    continue
         if status == "await_epic" and rec.get("epic_wait_stock"):
             if time.time() - float(rec.get("epic_wait_since") or time.time()) > EPIC_STOCK_WAIT_H * 3600:
                 _epic_manual(inv, f"{EPIC_STOCK_WAIT_H} ч у сайта активации нет мест "
@@ -5336,7 +5522,7 @@ def _epic_watch_once():
             continue
         if status == "await_epic":
             if not new:
-                if rec.get("epic_wait_stock"):
+                if rec.get("epic_wait_stock") or rec.get("epic_wait_site"):
                     continue
                 if waited > EPIC_WAIT_HOURS * 3600:
                     _epic_fallback(inv, f"покупатель {EPIC_WAIT_HOURS} ч не прислал код Epic")

@@ -381,6 +381,8 @@ class Activation:
         except Exception as e:
             return {"ok": False, "error": f"сайт активации не ответил: {str(e)[:120]}", "unknown": True}
         url, page = str(getattr(r, "url", "") or ""), r.text or ""
+        if r.status_code >= 500:     # шлюз/сервер упал — подтверждение могло и пройти: «неизвестно», не отказ
+            return {"ok": False, "error": _page_error(page) or f"HTTP {r.status_code}", "unknown": True}
         if r.status_code >= 400:
             return {"ok": False, "error": _page_error(page) or f"HTTP {r.status_code}"}
         if not self.public_id:
@@ -393,6 +395,20 @@ class Activation:
 
     def status(self):
         return order_status(self.public_id, self.base, self.s)
+
+
+def site_issue(err):
+    """Сбой связи с сайтом активации (таймаут, 5xx), а не ответ про код или ключ."""
+    return bool(re.search(r"не ответил|timed? ?out|timeout|connection|HTTP 5\d\d|curl: \(\d+\)", str(err or ""), re.I))
+
+
+def site_ok(base=None):
+    """Сайт активации отвечает и форма на месте? -> (True/False, ошибка)."""
+    try:
+        form, err = Activation(base).form_info()
+    except Exception as e:
+        return False, str(e)[:150]
+    return bool(form), err
 
 
 _DONE_ST = {"done", "completed", "complete", "success", "succeeded", "credited", "fulfilled", "finished", "delivered"}
